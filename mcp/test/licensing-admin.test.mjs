@@ -65,7 +65,7 @@ test('import-csv issues only new orders', async () => {
   await store(env, 'issue', { orderId: 'O1', email: 'a@b.com', source: 'email' });
   const res = await api(env, 'import-csv', { body: HEADER + 'O1,d,a@b.com,n\r\nO2,d,c@d.com,n\r\n' });
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { issued: 1, skipped: 1, rejected: [] });
+  assert.deepEqual(await res.json(), { issued: 1, skipped: 1, rejected: [], remaining: 0 });
   assert.equal(mail.length, 1);
   assert.equal((await list(env)).keys.find((k) => k.orderId === 'O2').source, 'csv');
 });
@@ -88,7 +88,7 @@ test('import-csv continues after a row throws and ISSUE_FAILED leaks no key', as
   env.KEYS.get = (id) => { const s = real(id); return { fetch: (u, i) => (String(u).endsWith('/issue') && ++n === 1 ? Promise.resolve(new Response('{}', { status: 500 })) : s.fetch(u, i)) }; };
   const res = await api(env, 'import-csv', { body: HEADER + 'O1,d,a@b.com,n\r\nO2,d,c@d.com,n\r\n' });
   const body = await res.json();
-  assert.deepEqual(body, { issued: 1, skipped: 0, rejected: [{ line: 2, reason: 'ISSUE_FAILED' }] });
+  assert.deepEqual(body, { issued: 1, skipped: 0, rejected: [{ line: 2, reason: 'ISSUE_FAILED' }], remaining: 0 });
   assert.ok(!JSON.stringify(body).includes('aur_'));
 });
 
@@ -127,4 +127,47 @@ test('disable, enable, set-email, resend, pending-clear', async () => {
   const [{ id }] = (await list(env)).pending;
   assert.equal((await api(env, 'pending-clear', { body: { id } })).status, 200);
   assert.equal((await list(env)).pending.length, 0);
+});
+
+const countKeys = (env) => {
+  const calls = []; const real = env.KEYS.get;
+  env.KEYS.get = (id) => { const s = real(id); return { fetch: (u, i) => { calls.push(String(u).replace('https://keys/', '')); return s.fetch(u, i); } }; };
+  return calls;
+};
+
+test('import-csv stays within the subrequest budget and resumes on re-import', async () => {
+  const env = makeEnv(); const mail = stubMail(); const keyCalls = countKeys(env);
+  const csv = HEADER + Array.from({ length: 20 }, (_, i) => `O${i},d,u${i}@b.com,n`).join('\r\n');
+  const first = await (await api(env, 'import-csv', { body: csv })).json();
+  assert.ok(first.issued < 20 && first.issued > 0); assert.ok(first.remaining > 0);
+  assert.equal(first.issued + first.remaining, 20);
+  assert.ok(keyCalls.length + mail.length <= 45);
+  const before = keyCalls.length + mail.length;
+  const second = await (await api(env, 'import-csv', { body: csv })).json();
+  assert.equal(second.skipped, first.issued); assert.equal(second.issued + second.remaining + second.skipped, 20);
+  assert.ok(keyCalls.length + mail.length - before <= 45);
+  let last = second;
+  while (last.remaining > 0) last = await (await api(env, 'import-csv', { body: csv })).json();
+  assert.equal(last.remaining, 0);
+  assert.equal((await list(env)).keys.length, 20);
+  const to = mail.map((m) => m.body.to[0]);
+  assert.equal(new Set(to).size, 20); assert.equal(to.length, 20);
+});
+
+test('import-csv sends one pending-add for all empty-orderId rows', async () => {
+  const env = makeEnv(); stubMail(); const keyCalls = countKeys(env);
+  const res = await (await api(env, 'import-csv', { body: HEADER + ' ,d,a@b.com,n\r\n,d,b@b.com,n\r\n ,d,c@b.com,n\r\n' })).json();
+  assert.equal(res.rejected.filter((r) => r.reason === 'ORDER_ID_EMPTY').length, 3);
+  assert.equal(keyCalls.filter((c) => c === 'pending-add').length, 1);
+  const { pending } = await list(env);
+  assert.equal(pending.length, 1); assert.match(pending[0].detail, /2, 3, 4/);
+});
+
+test('import-csv skips known orders without calling issue', async () => {
+  const env = makeEnv(); stubMail();
+  await store(env, 'issue', { orderId: 'O1', email: 'a@b.com', source: 'email' });
+  const keyCalls = countKeys(env);
+  const res = await (await api(env, 'import-csv', { body: HEADER + 'O1,d,a@b.com,n\r\n' })).json();
+  assert.equal(res.skipped, 1); assert.equal(res.issued, 0);
+  assert.ok(!keyCalls.includes('issue')); assert.equal(keyCalls.filter((c) => c === 'known').length, 1);
 });

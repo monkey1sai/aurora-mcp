@@ -4,6 +4,9 @@ import { parseOrderCsv } from './csv.mjs';
 import { issueAndDeliver, rotateAndDeliver } from './deliver.mjs';
 
 export const MAX_CSV_BYTES = 1000000;
+// Worker subrequest cap (Free plan: 50). Each new issuance may cost issue + mail + delivery + pending-add.
+export const IMPORT_SUBREQUEST_BUDGET = 45;
+const ISSUE_COST = 4;
 // Placeholder shell; Task 6 replaces this constant with the real admin page.
 export const ADMIN_PAGE = '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Aurora Admin</title></head><body><h1>Aurora Admin</h1><p>Admin page not installed yet.</p></body></html>';
 
@@ -31,12 +34,23 @@ async function importCsv(request, env, origin) {
   const body = new Uint8Array(await request.arrayBuffer());
   if (body.length > MAX_CSV_BYTES) return fail('PAYLOAD_TOO_LARGE', 413);
   const { rows, rejected, lines } = parseOrderCsv(new TextDecoder().decode(body));
-  let issued = 0, skipped = 0;
-  for (const r of rejected) {
-    if (r.reason !== 'ORDER_ID_EMPTY') continue;
-    await call(env, 'pending-add', { reason: 'CSV_NO_ORDER_ID', detail: 'CSV line ' + r.line });
+  let issued = 0, skipped = 0, used = 0, remaining = 0;
+  const empty = rejected.filter((r) => r.reason === 'ORDER_ID_EMPTY').map((r) => r.line);
+  if (empty.length) {
+    used++;
+    await call(env, 'pending-add', { reason: 'CSV_NO_ORDER_ID', detail: 'CSV lines without order id: ' + empty.join(', ') });
+  }
+  let known = new Set();
+  if (rows.length) {
+    used++;
+    const res = await call(env, 'known', { orderIds: rows.map((r) => r.orderId) });
+    if (!res.ok) return fail('KEYSTORE_FAILED', 502);
+    known = new Set((await res.json()).known);
   }
   for (const [i, { orderId, email }] of rows.entries()) {
+    if (known.has(orderId)) { skipped++; continue; }
+    if (used + ISSUE_COST > IMPORT_SUBREQUEST_BUDGET) { remaining++; continue; }
+    used += ISSUE_COST;
     try {
       const result = await issueAndDeliver(env, { orderId, email, source: 'csv', origin });
       if (result.created) issued++; else skipped++;
@@ -44,7 +58,7 @@ async function importCsv(request, env, origin) {
       rejected.push({ line: lines[i], reason: 'ISSUE_FAILED' });
     }
   }
-  return json({ issued, skipped, rejected });
+  return json({ issued, skipped, rejected, remaining });
 }
 
 const ROUTES = {

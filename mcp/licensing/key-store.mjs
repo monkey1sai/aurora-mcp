@@ -129,6 +129,13 @@ const ROUTES = {
     return json({ key });
   },
 
+  async '/known'(txn, { orderIds }) {
+    if (!Array.isArray(orderIds) || orderIds.length > 5000 || !orderIds.every(isText)) return invalid();
+    const known = [];
+    for (const id of new Set(orderIds.map(v => v.trim()))) if (await txn.get('order:' + id)) known.push(id);
+    return json({ known });
+  },
+
   async '/list'(txn) {
     const keys = [];
     for (const [k, rec] of await txn.list({ prefix: 'key:' })) {

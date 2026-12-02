@@ -97,3 +97,16 @@ test('delivery, set-email and pending bookkeeping', async () => {
   assert.equal(list.keys[0].delivery, 'sent'); assert.equal(list.pending.length, 0);
   assert.equal(JSON.stringify(list).includes('"hash"'), false); assert.equal(JSON.stringify(list).includes(key), false);
 });
+
+test('known lists only existing orderIds, trims, validates, leaks nothing', async () => {
+  const s = store(); const key = await issue(s, 'O1');
+  const res = await call(s, '/known', { orderIds: [' O1 ', 'O2', 'O1'] });
+  assert.equal(res.status, 200);
+  const text = JSON.stringify(await res.json());
+  assert.equal(text, '{"known":["O1"]}');
+  assert.equal(text.includes(key) || text.includes('a@b.com'), false);
+  assert.equal((await call(s, '/known', { orderIds: 'O1' })).status, 400);
+  assert.equal((await call(s, '/known', { orderIds: ['O1', 5] })).status, 400);
+  assert.equal((await call(s, '/known', { orderIds: Array.from({ length: 5001 }, (_, i) => 'x' + i) })).status, 400);
+  assert.equal((await call(s, '/known', { orderIds: Array.from({ length: 5000 }, (_, i) => 'x' + i) })).status, 200);
+});
