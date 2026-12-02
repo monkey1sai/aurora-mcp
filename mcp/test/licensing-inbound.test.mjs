@@ -67,11 +67,11 @@ test('decodeMessage: RFC 2047 B and Q subjects, folding, adjacent words', () => 
 
 test('checkSender rules', () => {
   const env = makeEnv();
-  const ok = { from: `Portaly <${SENDER.toUpperCase()}>` };
+  const ok = { fromRaw: `Portaly <${SENDER.toUpperCase()}>`, fromCount: 1 };
   assert.equal(checkSender({ from: SENDER }, ok, env), true);
   assert.equal(checkSender({ from: OWNER }, ok, env), true);
   assert.equal(checkSender({ from: 'evil@example.test' }, ok, env), false);
-  assert.equal(checkSender({ from: SENDER }, { from: 'evil@example.test' }, env), false);
+  assert.equal(checkSender({ from: SENDER }, { fromRaw: 'evil@example.test', fromCount: 1 }, env), false);
   assert.equal(checkSender({ from: SENDER }, ok, makeEnv({ ORDER_SENDER: 'set-before-deploy' })), false);
   assert.equal(checkSender({ from: SENDER }, ok, makeEnv({ ORDER_SENDER: undefined })), false);
   // placeholder OWNER_EMAIL must not authorize an envelope sender of the same text
@@ -185,4 +185,39 @@ test('no key or console output of addresses in pending, notifications or logs', 
   for (const n of notices) assert.doesNotMatch(n.body.text, /aur_/);
   assert.doesNotMatch(JSON.stringify(await pending(env)), /aur_/);
   assert.doesNotMatch(logs.join('\n'), /example\.test|aur_/);
+});
+
+const fromCase = async (rawHeaders, bodyHeaders = {}) => {
+  const env = makeEnv(); stubFetch();
+  const raw = enc(rawHeaders + '\r\nSubject: s\r\n\r\nbody');
+  return handleInboundEmail(msg(raw), env, { parse: parseOk });
+};
+test('From spoofing variants are rejected-sender', async () => {
+  const q = `From: "<${SENDER}>" <evil@example.test>`;
+  assert.equal(await fromCase(q), 'rejected-sender');
+  const word = '=?UTF-8?Q?=3C' + SENDER + '=3E?= <evil@example.test>';
+  assert.equal(await fromCase('From: ' + word), 'rejected-sender');
+  assert.equal(await fromCase(`From: evil@example.test (${SENDER})`), 'rejected-sender');
+  assert.equal(await fromCase(`From: Portaly <${SENDER}>, evil@example.test`), 'rejected-sender');
+  assert.equal(await fromCase(`From: Portaly <${SENDER}>
+From: evil@example.test`), 'rejected-sender');
+  assert.equal(await fromCase(`From: evil@example.test
+From: Portaly <${SENDER}>`), 'rejected-sender');
+});
+test('legitimate From forms are still accepted', async () => {
+  assert.equal(await fromCase(`From: "Portaly" <${SENDER}>`), 'issued');
+  assert.equal(await fromCase(`From: ${SENDER}`), 'issued');
+  assert.equal(await fromCase(`From: Portaly (shop) <${SENDER.toUpperCase()}>`), 'issued');
+});
+test('delivery failure -> issued-undelivered, one owner notice without key or buyer email', async () => {
+  const env = makeEnv(); const calls = [];
+  globalThis.fetch = async (url, init) => { const body = JSON.parse(init.body); calls.push({ body }); return new Response('x', { status: body.to[0] === OWNER ? 200 : 500 }); };
+  assert.equal(await handleInboundEmail(msg(goodMail()), env, { parse: parseOk }), 'issued-undelivered');
+  const notices = calls.filter((c) => c.body.to[0] === OWNER);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0].body.text, /ord-1/);
+  assert.doesNotMatch(notices[0].body.text + notices[0].body.subject, /aur_|buyer@example/);
+  const items = await pending(env);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].reason, 'DELIVERY_FAILED');
 });

@@ -20,12 +20,12 @@ function splitMessage(bin) {
   const m = bin.match(/\r?\n\r?\n/);
   const head = m ? bin.slice(0, m.index) : bin;
   const body = m ? bin.slice(m.index + m[0].length) : '';
-  const headers = {};
+  const headers = {}, counts = {};
   for (const line of head.replace(/\r?\n[ \t]+/g, ' ').split(/\r?\n/)) {
     const i = line.indexOf(':');
-    if (i > 0) { const k = line.slice(0, i).trim().toLowerCase(); if (!(k in headers)) headers[k] = line.slice(i + 1).trim(); }
+    if (i > 0) { const k = line.slice(0, i).trim().toLowerCase(); counts[k] = (counts[k] || 0) + 1; if (!(k in headers)) headers[k] = line.slice(i + 1).trim(); }
   }
-  return { headers, body };
+  return { headers, body, counts };
 }
 
 function decodeWords(value) {
@@ -89,21 +89,33 @@ export function decodeMessage(raw) {
   const found = {};
   collect(root, found);
   const text = found.plain !== undefined ? found.plain : found.html !== undefined ? stripHtml(found.html) : '';
-  return { from: headerText(root.headers.from), subject: headerText(root.headers.subject), text };
+  return { from: headerText(root.headers.from), fromRaw: root.headers.from || '', fromCount: root.counts.from || 0, subject: headerText(root.headers.subject), text };
 }
 
 // ---- Sender policy ----------------------------------------------------------------------------
-const addressOf = (s) => {
-  const m = String(s || '').match(/<([^<>]+)>/);
-  return normalizeEmail(m ? m[1] : s);
-};
+// Address from the RAW From value (never the encoded-word-decoded one): quoted strings and
+// comments are removed first, then exactly one <addr> (or a bare addr-spec) must remain.
+const ADDR = /^[^\s@<>(),;:"\\]+@[^\s@<>(),;:"\\]+$/;
+export function addressOf(raw) {
+  let v = String(raw || '').replace(/"(?:[^"\\]|\\.)*"/g, ' ');
+  for (let prev; prev !== v;) { prev = v; v = v.replace(/\([^()]*\)/g, ' '); }
+  const groups = v.match(/<[^<>]*>/g) || [];
+  let addr;
+  if (groups.length === 1) {
+    const outside = v.replace(groups[0], ' ');
+    if (/[<>@,;]/.test(outside)) return null;
+    addr = groups[0].slice(1, -1).trim();
+  } else if (groups.length === 0 && !/[<>]/.test(v)) addr = v.trim();
+  else return null;
+  return ADDR.test(addr) ? normalizeEmail(addr) : null;
+}
 
 // Header From must be ORDER_SENDER; the envelope sender must be ORDER_SENDER or the owner's
 // forwarding mailbox. Task 8 may tighten this with authentication headers.
 export function checkSender(message, decoded, env) {
   if (!configured(env.ORDER_SENDER)) return false;
   const order = normalizeEmail(env.ORDER_SENDER);
-  if (addressOf(decoded.from) !== order) return false;
+  if (decoded.fromCount !== 1 || addressOf(decoded.fromRaw) !== order) return false;
   const envelope = normalizeEmail(message.from || '');
   if (envelope === order) return true;
   return configured(env.OWNER_EMAIL) && envelope === normalizeEmail(env.OWNER_EMAIL);
@@ -164,7 +176,17 @@ export async function handleInboundEmail(message, env, { parse }) {
       await record(env, 'ISSUE_FAILED', message, subject, { orderId, email, note: String((err && err.message) || err).split(':')[0] });
       return 'failed';
     }
-    return result.created ? 'issued' : 'duplicate';
+    if (!result.created) return 'duplicate';
+    if (result.delivery === 'failed') {
+      // DELIVERY_FAILED pending is already recorded by deliver(); only tell the creator.
+      await notifyOwner(env, {
+        subject: 'Aurora：訂單金鑰已建立但寄送失敗',
+        text: `訂單編號：${clip(orderId, 100)}
+金鑰已建立，但寄給買家的信件失敗。請至管理介面的待處理清單重新寄送。`,
+      });
+      return 'issued-undelivered';
+    }
+    return 'issued';
   } catch (err) {
     try { await record(env, 'INBOUND_ERROR', message, subject, { note: String((err && err.name) || 'Error') }); } catch { /* never throw */ }
     return 'failed';
