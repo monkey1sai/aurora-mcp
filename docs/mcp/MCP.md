@@ -37,20 +37,21 @@ HTTP 範例：先 `npm run mcp:http`，在支援 URL 型 MCP 的宿主新增 `ht
 
 建議 AI 工作順序：
 
-1. `get_capabilities`：查實際 render 模式、資源限制與是否能控制瀏覽器。
-2. `get_catalog`／`get_parameter_schema`：查音色、曲目、樂句與原生單位。
-3. `create_project` → `compose_music`，或 `generate_jam`／`design_sound_effect`。
-4. 用五軸、`set_parameters`、`set_track` 與音色操作修訂。每次保存回傳的完整 project。
+1. `get_capabilities`：查實際 render 模式、`timbreInspection`（`acoustic` vs `static`）、資源限制與是否能控制瀏覽器。
+2. `get_catalog`／`get_parameter_schema`：查音色、流行音色原型（`timbreArchetypes` / `timbreStyles` / `timbreLayers` / `polishTargets`）、曲目、樂句與原生單位。
+3. `create_project` → `compose_music`，或 `generate_jam`／`design_sound_effect`，或 `design_timbre`（建構三層架構現代流行音色）。
+4. 用五軸、`layer_timbre`、`inspect_timbre`、`polish_timbre`、`set_parameters`、`set_track` 與音色操作修訂。每次保存回傳的完整 project。
 5. `validate_project` → `render_audio`。只有 `artifact-ready` 才是音訊完成；`queued` 必須遵照 renderUrl 的操作要求。
 6. 保存 WAV、project JSON 與 metrics。Node 的音訊 resource 是 `aurora://artifacts/{id}/wav`。
 
 ## 功能覆蓋
 
-公開 Cloudflare 提供 39 tools；Node loopback 另有 `browser_command`，共 40 tools。
+公開 Cloudflare 提供 43 tools；Node stdio 提供 43 tools；Node loopback 另有 `browser_command`，共 44 tools。
 
 | 網站能力 | MCP 對應 | 範圍 |
 |---|---|---|
-| 音色、235 原生參數、4 Macro、8 調變路由 | get_catalog/get_parameter_schema/get_preset、set_parameters/set_macros/set_track | 含全部引擎、濾波、包絡、FX；global 與 patch 分開儲存 |
+| 音色、237 原生參數（含 `eq.air`、`eq.bassmono` 及 `airChoir`/`silkBell`/`modernSaw`/`popBrass` 波表）、4 Macro、8 調變路由 | get_catalog/get_parameter_schema/get_preset、set_parameters/set_macros/set_track | 含全部引擎、濾波、包絡、FX；global 與 patch 分開儲存 |
+| 流行音色設計、語義疊層、混音拋光與聲學檢驗 | design_timbre、layer_timbre、polish_timbre、inspect_timbre | 28 種三層現代流行原型、13 風格、7 質性滑桿、8 種語義疊層、5 種混音目標；Node Worker 執行離線聲學量測（LUFS / True Peak / 7 頻段 / 巨集安全）與自動響度校準，Cloudflare Worker 維持純靜態結構稽核（`static`）與解析估算校準（`analytical-fallback`），不在 Worker 實體化 `Synth` 或波表 |
 | 動機作曲與多聲部 | create_project/compose_music/generate_jam、add_track/remove_track/resize_project | 最多8聲部；7 Jam風格 |
 | 場景音效 | design_sound_effect | impact/whoosh/riser/downer/ambience/ui/alarm/footstep/laser；可繼續改參數 |
 | 魔法調音、Morph、突變／隨機、演化 | apply_mood/morph_patch/mutate_patch/evolve_sound | 重用網站共用運算；apply_mood 回傳網站變更摘要；Morph B 可為原廠音色、任意 patch 或 seeded 🎲 隨機 B；mutate_patch `category` 對應隨機音色分類；evolve_sound `algorithm:"website"` 使用網站自動演化（`src/demo/drift.js`）輸出明確自動化 |
@@ -76,7 +77,7 @@ HTTP 範例：先 `npm run mcp:http`，在支援 URL 型 MCP 的宿主新增 `ht
 - Node artifact 預算預設為同目錄 100 MB／1 小時，`AURORA_ARTIFACT_BUDGET_BYTES`（60000000–10000000000）可調；一個 48 kHz／24-bit 180 秒 WAV 約 51.8 MB，預設值下一小時內第二個同規格渲染會回 `STORAGE_LIMIT`。預算計入同一目錄所有未到期 artifact，多個 process 共用目錄時沒有跨 process 鎖。
 - Studio 瀏覽器渲染預算依作品長度計算（每秒音訊 3 秒，60 秒–10 分鐘），舊版固定 60 秒會讓 MCP 已接受的長篇 job 無法完成。
 
-四個 JSON resources：`aurora://axes`、`aurora://catalog`、`aurora://parameters`、`aurora://capabilities`。Prompt：`scene_sound`。
+四個 JSON resources：`aurora://axes`、`aurora://catalog`、`aurora://parameters`、`aurora://capabilities`。Prompts：`scene_sound`、`pop_timbre`。
 
 ## Render 與儲存界線
 

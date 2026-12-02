@@ -35,8 +35,37 @@ export function nodeAdapter({ baseUrl = '', timeoutMs = 60000, concurrency = 1, 
   };
   const cleanupTimer = setInterval(() => { purge().catch(()=>{}); }, 60000); cleanupTimer.unref();
   const resolve = async id => { await purge(); const a = artifacts.get(id); if (!a) fail('ARTIFACT_NOT_FOUND', 'Artifact is missing, expired or belongs to another process'); return a; };
+  const runWorkerTask = async (workerData, ctx = {}, taskTimeoutMs = timeoutMs) => {
+    if (closed) fail('SHUTTING_DOWN', 'Renderer closed');
+    const signal = ctx?.signal;
+    if (signal?.aborted) fail('CANCELLED', 'Render cancelled');
+    const w = new Worker(new URL('./render-worker.mjs', import.meta.url), { workerData, resourceLimits: { maxOldGenerationSizeMb: 256 } });
+    active.add(w);
+    try {
+      return await new Promise((res, rej) => {
+        let settled = false;
+        const finish = (error, value) => { if (settled) return; settled = true; clearTimeout(timer); signal?.removeEventListener('abort', abort); error ? rej(error) : res(value); };
+        const abort = () => { w.terminate(); finish(Object.assign(new Error('Render cancelled'), { code: 'CANCELLED' })); };
+        const timer = setTimeout(() => { w.terminate(); finish(Object.assign(new Error('Render exceeded wall-clock budget'), { code: 'RENDER_TIMEOUT' })); }, taskTimeoutMs);
+        signal?.addEventListener('abort', abort, { once: true });
+        w.once('message', value => value.error ? finish(Object.assign(new Error(value.error.message), { code: value.error.code })) : finish(null, value));
+        w.once('error', error => finish(error));
+        w.once('exit', code => { if (!settled) finish(Object.assign(new Error('Render worker exited: ' + code), { code: 'RENDER_FAILED' })); });
+      });
+    } finally { await w.terminate(); active.delete(w); }
+  };
+  const timbreTimeoutMs = Math.min(Math.max(timeoutMs, 15000), 60000);
   const adapters = {
     renderMode: 'node-worker',
+    timbreInspection: 'acoustic',
+    async inspectTimbre(patch, options = {}, ctx = {}) {
+      const { result } = await runWorkerTask({ mode: 'inspect', patch, options }, ctx, timbreTimeoutMs);
+      return result;
+    },
+    async calibrateTimbre(patch, options = {}, ctx = {}) {
+      const { result } = await runWorkerTask({ mode: 'calibrate', patch, options }, ctx, timbreTimeoutMs);
+      return result;
+    },
     async render(project, options, ctx = {}) {
       validateProject(project); const plan = renderPlan(project, options); await purge();
       if (closed) fail('SHUTTING_DOWN', 'Renderer closed');
@@ -47,19 +76,7 @@ export function nodeAdapter({ baseUrl = '', timeoutMs = 60000, concurrency = 1, 
       if (signal?.aborted) fail('CANCELLED', 'Render cancelled');
       rendering++;
       try {
-      const w = new Worker(new URL('./render-worker.mjs', import.meta.url), { workerData: { project, options }, resourceLimits: { maxOldGenerationSizeMb: 256 } }); active.add(w);
-      let result;
-      try {
-        result = await new Promise((res, rej) => {
-          let settled = false;
-          const finish = (error, value) => { if (settled) return; settled = true; clearTimeout(timer); signal?.removeEventListener('abort', abort); error ? rej(error) : res(value); };
-          const abort = () => { w.terminate(); finish(Object.assign(new Error('Render cancelled'), { code: 'CANCELLED' })); };
-          const timer = setTimeout(() => { w.terminate(); finish(Object.assign(new Error('Render exceeded wall-clock budget'), { code: 'RENDER_TIMEOUT' })); }, timeoutMs);
-          signal?.addEventListener('abort', abort, { once: true });
-          w.once('message', value => value.error ? finish(Object.assign(new Error(value.error.message), { code: value.error.code })) : finish(null, value));
-          w.once('error', error => finish(error)); w.once('exit', code => { if (!settled) finish(Object.assign(new Error('Render worker exited: ' + code), { code: 'RENDER_FAILED' })); });
-        });
-      } finally { await w.terminate(); active.delete(w); }
+      const result = await runWorkerTask({ mode: 'render', project, options }, ctx, timeoutMs);
       const id = randomUUID(), bytes = Buffer.from(result.wav), hash = createHash('sha256').update(bytes).digest('hex');
       await fs.mkdir(OUT, { recursive: true });
       const wavPath = path.join(OUT, id + '.wav'), projectPath = path.join(OUT, id + '.json');
