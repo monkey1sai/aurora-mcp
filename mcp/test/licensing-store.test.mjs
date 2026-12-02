@@ -59,6 +59,19 @@ test('disabled key is rejected immediately; rotate invalidates old key', async (
   assert.equal((await call(s, '/verify', { hash: 'f'.repeat(64) })).status, 401);
 });
 
+test('rotating a disabled key yields an active key with reset delivery', async () => {
+  const s = store(); const old = await issue(s); const oldHash = await hashKey(old);
+  await call(s, '/delivery', { orderId: 'O1', delivery: 'failed', error: 'smtp down' });
+  await call(s, '/status', { orderId: 'O1', status: 'disabled' });
+  const rotated = await (await call(s, '/rotate', { orderId: 'O1' })).json();
+  const newHash = await hashKey(rotated.key);
+  assert.equal((await call(s, '/verify', { hash: newHash })).status, 200);
+  assert.equal((await call(s, '/verify', { hash: oldHash })).status, 401);
+  const list = await (await call(s, '/list', {})).json();
+  assert.equal(list.keys[0].status, 'active'); assert.equal(list.keys[0].delivery, 'pending');
+  assert.equal('deliveryError' in await s.state.storage.get('key:' + newHash), false);
+});
+
 test('new owner key revokes previous owner key', async () => {
   const s = store();
   const first = (await (await call(s, '/owner', {})).json()).key;

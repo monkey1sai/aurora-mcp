@@ -83,7 +83,9 @@ const ROUTES = {
     const oldHash = await txn.get('order:' + orderId);
     const rec = oldHash && await txn.get('key:' + oldHash);
     if (!rec) return json({ error: 'NOT_FOUND' }, 404);
-    const { key, hash } = await createKeyRecord(txn, { ...rec, delivery: 'pending', deliveryError: undefined });
+    const next = { ...rec, status: 'active', delivery: 'pending' };
+    delete next.deliveryError;
+    const { key, hash } = await createKeyRecord(txn, next);
     await txn.delete('key:' + oldHash);
     await txn.delete('usage:' + oldHash);
     await txn.put('order:' + orderId, hash);
