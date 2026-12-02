@@ -1,0 +1,130 @@
+import test, { afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import worker, { KeyStore } from '../cloud-worker.mjs';
+import { parseOrderCsv } from '../licensing/csv.mjs';
+import { ns } from './fake-env.mjs';
+
+const realFetch = globalThis.fetch;
+afterEach(() => { globalThis.fetch = realFetch; });
+
+const TOKEN = 'test-admin-token';
+const makeEnv = (extra = {}) => ({ KEYS: ns(KeyStore), ADMIN_TOKEN: TOKEN, RESEND_API_KEY: 're_test', MAIL_FROM: 'Aurora <k@example.com>', ...extra });
+const stubMail = (status = 200) => {
+  const calls = [];
+  globalThis.fetch = async (url, init) => { calls.push({ url, body: JSON.parse(init.body) }); return new Response('ok', { status }); };
+  return calls;
+};
+const api = (env, path, { method = 'POST', body, token = TOKEN, headers = {} } = {}) =>
+  worker.fetch(new Request('https://aurora.example/admin/api/' + path, {
+    method, body: body === undefined ? undefined : (typeof body === 'string' ? body : JSON.stringify(body)),
+    headers: { ...(token ? { authorization: 'Bearer ' + token } : {}), ...headers },
+  }), env);
+const store = (env, route, body = {}) => env.KEYS.get('keys').fetch('https://keys/' + route, { method: 'POST', body: JSON.stringify(body) });
+const list = async (env) => (await api(env, 'list', { method: 'GET' })).json();
+const HEADER = '訂單編號,成立時間,Email,姓名\r\n';
+
+test('parseOrderCsv handles BOM, CRLF, quoted commas and missing column', () => {
+  const csv = '\uFEFF訂單編號,成立時間,Email,姓名\r\nO1,2026-12-01,"A@b.com","王, 小明"\r\nO1,2026-12-01,a@b.com,x\r\n';
+  assert.deepEqual(parseOrderCsv(csv).rows, [{ orderId: 'O1', email: 'a@b.com' }]);
+  assert.equal(parseOrderCsv('Email\r\na@b.com').rejected[0].reason, 'ORDER_ID_COLUMN_MISSING');
+});
+
+test('parseOrderCsv reports physical lines, trims ids and handles quoted newlines', () => {
+  const csv = HEADER + '"O1\n",d,a@b.com,"x\ny"\r\n  ,d,c@d.com,n\r\nO3,d,not-an-email,n\r\nO4,d,E@F.com,n';
+  const out = parseOrderCsv(csv);
+  assert.deepEqual(out.rows, [{ orderId: 'O1', email: 'a@b.com' }, { orderId: 'O4', email: 'e@f.com' }]);
+  assert.deepEqual(out.rejected, [{ line: 5, reason: 'ORDER_ID_EMPTY' }, { line: 6, reason: 'EMAIL_INVALID' }]);
+});
+
+test('admin API requires ADMIN_TOKEN and 503 when unset', async () => {
+  const env = makeEnv();
+  const none = await api(env, 'list', { method: 'GET', token: null });
+  assert.equal(none.status, 401); assert.deepEqual(await none.json(), { error: 'ADMIN_UNAUTHORIZED' });
+  assert.equal(none.headers.get('cache-control'), 'no-store');
+  assert.equal((await api(env, 'list', { method: 'GET', token: 'wrong' })).status, 401);
+  const unset = await api(makeEnv({ ADMIN_TOKEN: undefined }), 'list', { method: 'GET' });
+  assert.equal(unset.status, 503); assert.deepEqual(await unset.json(), { error: 'ADMIN_NOT_CONFIGURED' });
+  assert.equal((await api(env, 'list', { method: 'GET' })).status, 200);
+});
+
+test('routing: page shell, unknown route, wrong method, non-admin paths', async () => {
+  const env = makeEnv();
+  const page = await worker.fetch(new Request('https://aurora.example/admin'), env);
+  assert.equal(page.status, 200); assert.equal(page.headers.get('content-type'), 'text/html; charset=utf-8');
+  assert.equal((await api(env, 'nope', { method: 'GET' })).status, 404);
+  assert.equal((await (await api(env, 'nope', { method: 'GET' })).json()).error, 'NOT_FOUND');
+  assert.equal((await api(env, 'list', { method: 'POST', body: {} })).status, 405);
+  assert.equal((await api(env, 'import-csv', { method: 'GET' })).status, 405);
+  const { handleAdmin } = await import('../licensing/admin.mjs');
+  assert.equal(await handleAdmin(new Request('https://aurora.example/administrator'), env), null);
+  assert.equal(await handleAdmin(new Request('https://aurora.example/health'), env), null);
+});
+
+test('import-csv issues only new orders', async () => {
+  const env = makeEnv(); const mail = stubMail();
+  await store(env, 'issue', { orderId: 'O1', email: 'a@b.com', source: 'email' });
+  const res = await api(env, 'import-csv', { body: HEADER + 'O1,d,a@b.com,n\r\nO2,d,c@d.com,n\r\n' });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { issued: 1, skipped: 1, rejected: [] });
+  assert.equal(mail.length, 1);
+  assert.equal((await list(env)).keys.find((k) => k.orderId === 'O2').source, 'csv');
+});
+
+test('import-csv rejects bad rows, records pending for empty id, survives failures', async () => {
+  const env = makeEnv(); stubMail();
+  const res = await api(env, 'import-csv', { body: HEADER + ' ,d,a@b.com,n\r\nO2,d,bad,n\r\nO3,d,c@d.com,n\r\n' });
+  const body = await res.json();
+  assert.deepEqual(body.rejected, [{ line: 2, reason: 'ORDER_ID_EMPTY' }, { line: 3, reason: 'EMAIL_INVALID' }]);
+  assert.equal(body.issued, 1);
+  const data = await list(env);
+  assert.equal(data.pending.length, 1); assert.equal(data.pending[0].reason, 'CSV_NO_ORDER_ID');
+  assert.ok(!JSON.stringify(body).includes('@'));
+});
+
+test('import-csv continues after a row throws and ISSUE_FAILED leaks no key', async () => {
+  const env = makeEnv(); stubMail();
+  const real = env.KEYS.get;
+  let n = 0;
+  env.KEYS.get = (id) => { const s = real(id); return { fetch: (u, i) => (String(u).endsWith('/issue') && ++n === 1 ? Promise.resolve(new Response('{}', { status: 500 })) : s.fetch(u, i)) }; };
+  const res = await api(env, 'import-csv', { body: HEADER + 'O1,d,a@b.com,n\r\nO2,d,c@d.com,n\r\n' });
+  const body = await res.json();
+  assert.deepEqual(body, { issued: 1, skipped: 0, rejected: [{ line: 2, reason: 'ISSUE_FAILED' }] });
+  assert.ok(!JSON.stringify(body).includes('aur_'));
+});
+
+test('import-csv enforces 1,000,000 byte cap', async () => {
+  const env = makeEnv();
+  const res = await api(env, 'import-csv', { body: 'x'.repeat(1000001) });
+  assert.equal(res.status, 413); assert.deepEqual(await res.json(), { error: 'PAYLOAD_TOO_LARGE' });
+});
+
+test('owner-key returns key once and list never shows it', async () => {
+  const env = makeEnv();
+  const res = await api(env, 'owner-key');
+  const { key } = await res.json();
+  assert.match(key, /^aur_/); assert.equal(res.headers.get('cache-control'), 'no-store');
+  const text = JSON.stringify(await list(env));
+  assert.ok(!text.includes(key));
+});
+
+test('disable, enable, set-email, resend, pending-clear', async () => {
+  const env = makeEnv(); const mail = stubMail();
+  await api(env, 'import-csv', { body: HEADER + 'O1,d,a@b.com,n\r\n' });
+  assert.equal((await api(env, 'disable', { body: { orderId: ' O1 ' } })).status, 200);
+  assert.equal((await list(env)).keys[0].status, 'disabled');
+  assert.equal((await api(env, 'enable', { body: { orderId: 'O1' } })).status, 200);
+  assert.equal((await list(env)).keys[0].status, 'active');
+  assert.equal((await api(env, 'set-email', { body: { orderId: 'O1', email: 'New@B.com' } })).status, 200);
+  assert.equal((await list(env)).keys[0].email, 'new@b.com');
+  const resend = await api(env, 'resend', { body: { orderId: 'O1' } });
+  assert.deepEqual(await resend.json(), { delivery: 'sent' });
+  assert.deepEqual(mail.at(-1).body.to, ['new@b.com']);
+  assert.equal((await api(env, 'resend', { body: { orderId: 'ZZ' } })).status, 404);
+  assert.equal((await api(env, 'disable', { body: { orderId: 'ZZ' } })).status, 404);
+  assert.equal((await api(env, 'disable', { body: {} })).status, 400);
+  assert.equal((await api(env, 'disable', { body: '{not json' })).status, 400);
+  await store(env, 'pending-add', { reason: 'X', detail: 'd' });
+  const [{ id }] = (await list(env)).pending;
+  assert.equal((await api(env, 'pending-clear', { body: { id } })).status, 200);
+  assert.equal((await list(env)).pending.length, 0);
+});

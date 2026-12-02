@@ -3,6 +3,7 @@ import { createServer } from './server.mjs';
 import { validateProject, LIMITS } from '../src/creation/project.js';
 import { renderPlan } from '../src/creation/render.js';
 import { extractKey, hashKey } from './licensing/keys.mjs';
+import { handleAdmin } from './licensing/admin.mjs';
 export { KeyStore } from './licensing/key-store.mjs';
 const UUID = /^[a-f0-9-]{36}$/;
 const CHUNK = 65536, TTL = 3600000;
@@ -34,6 +35,7 @@ export default {
     // Same-origin website requests or non-browser MCP clients. Never accept a foreign web Origin.
     const origin = request.headers.get('origin');
     if (origin && origin !== url.origin) return json({ error: 'ORIGIN_REJECTED' }, 403);
+    const admin = await handleAdmin(request, env); if (admin) return admin;
     if (url.pathname === '/health') return json({ status: 'ok', mcp: '/mcp', render: 'browser-worker', protocol: ['2026-07-28', 'legacy-stateless'] });
     if (url.pathname === '/rooms' || url.pathname.startsWith('/rooms/')) return json({ error: 'BROWSER_CONTROL_LOCAL_ONLY', message: 'Live control uses the loopback Node server. This public endpoint cannot control another visitor.' }, 403);
     const isMcp = url.pathname === '/mcp' || url.pathname.startsWith('/mcp/k/');
