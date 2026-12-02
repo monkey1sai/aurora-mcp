@@ -27,8 +27,8 @@ test('a slow PUT cannot commit past expiry, and a simultaneous PUT is rejected',
 test('global daily admission refuses byte, job and request overflow; resets on next UTC day',async()=>{
   const state={storage:new Storage()},budget=new AdmissionBudget(state);
   const reserve=bytes=>budget.fetch(new Request('https://budget/allow',{method:'POST',body:JSON.stringify(bytes===undefined?{}:{bytes})}));
-  for(let i=0;i<3;i++)assert.equal((await reserve(32000000)).status,200);assert.equal((await reserve(32000000)).status,429);
-  await state.storage.deleteAll();for(let i=0;i<20;i++)assert.equal((await reserve(44)).status,200);assert.equal((await reserve(44)).status,429);
-  await state.storage.deleteAll();for(let i=0;i<5000;i++)assert.equal((await reserve()).status,200);assert.equal((await reserve()).status,429);
+  for(let i=0;i<62;i++)assert.equal((await reserve(32000000)).status,200);assert.equal((await reserve(32000000)).status,429);
+  await state.storage.deleteAll();for(let i=0;i<200;i++)assert.equal((await reserve(44)).status,200);assert.equal((await reserve(44)).status,429);
+  await state.storage.deleteAll();for(let i=0;i<50000;i++)assert.equal((await reserve()).status,200);assert.equal((await reserve()).status,429);
   const counter=await state.storage.get('counter');counter.day='2000-01-01';await state.storage.put('counter',counter);assert.equal((await reserve()).status,200);
 });

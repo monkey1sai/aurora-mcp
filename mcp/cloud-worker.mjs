@@ -2,17 +2,23 @@ import { createMcpHandler } from '@modelcontextprotocol/server';
 import { createServer } from './server.mjs';
 import { validateProject, LIMITS } from '../src/creation/project.js';
 import { renderPlan } from '../src/creation/render.js';
+import { extractKey, hashKey } from './licensing/keys.mjs';
+export { KeyStore } from './licensing/key-store.mjs';
 const UUID = /^[a-f0-9-]{36}$/;
 const CHUNK = 65536, TTL = 3600000;
 // Body aggregation plus SHA-256 must fit the Worker memory budget.
 const CLOUD_BYTES = 32000000;
-const DAILY_REQUESTS = 5000, DAILY_JOBS = 20, DAILY_AUDIO_BYTES = 100000000;
+const DAILY_REQUESTS = 50000, DAILY_JOBS = 200, DAILY_AUDIO_BYTES = 2000000000;
 async function budget(env, bytes) {
   const response = await env.BUDGET.get(env.BUDGET.idFromName('daily')).fetch('https://budget/allow', { method:'POST', body:JSON.stringify(bytes === undefined ? {} : {bytes}) });
   return response.ok;
 }
 function cloudPlan(project, options) { const plan = renderPlan(project, options); if (plan.bytes > CLOUD_BYTES) throw new Error('CLOUD_OUTPUT_LIMIT: choose 24000 Hz, 16-bit or a shorter project; cloud upload limit is 32 MB'); return plan; }
 const json = (data, status = 200) => Response.json(data, { status, headers: { 'cache-control': 'no-store' } });
+const keyStore = (env) => env.KEYS.get(env.KEYS.idFromName('keys'));
+const keyCall = (env, route, hash) => keyStore(env).fetch('https://keys' + route, { method: 'POST', body: JSON.stringify({ hash }) });
+const KEY_MESSAGE = 'A purchased Aurora key is required. Send Authorization: Bearer <key> or use /mcp/k/<key>.';
+const keyRejected = (env, error) => json({ error, message: KEY_MESSAGE, purchaseUrl: env.PURCHASE_URL }, 401);
 const stub = (env, id) => env.JOBS.get(env.JOBS.idFromName(id));
 async function boundedBody(request, maximum) {
   const announced = Number(request.headers.get('content-length')); if (announced > maximum) throw new Error('Request exceeds byte budget');
@@ -30,19 +36,30 @@ export default {
     if (origin && origin !== url.origin) return json({ error: 'ORIGIN_REJECTED' }, 403);
     if (url.pathname === '/health') return json({ status: 'ok', mcp: '/mcp', render: 'browser-worker', protocol: ['2026-07-28', 'legacy-stateless'] });
     if (url.pathname === '/rooms' || url.pathname.startsWith('/rooms/')) return json({ error: 'BROWSER_CONTROL_LOCAL_ONLY', message: 'Live control uses the loopback Node server. This public endpoint cannot control another visitor.' }, 403);
-    if (url.pathname === '/mcp' || url.pathname.startsWith('/jobs/')) {
-      if (!env.LIMITER || !env.BUDGET) return json({ error: 'LIMITER_AND_BUDGET_REQUIRED' }, 503);
+    const isMcp = url.pathname === '/mcp' || url.pathname.startsWith('/mcp/k/');
+    if (isMcp || url.pathname.startsWith('/jobs/')) {
+      if (!env.LIMITER || !env.BUDGET || (isMcp && !env.KEYS)) return json({ error: 'LIMITER_AND_BUDGET_REQUIRED' }, 503);
       const limit = await env.LIMITER.limit({ key: request.headers.get('cf-connecting-ip') || 'unknown' });
       if (!limit.success) return json({ error: 'RATE_LIMIT' }, 429);
-      if (!await budget(env)) return json({error:'DAILY_REQUEST_BUDGET',message:'Public daily request quota reached; use local MCP or retry tomorrow UTC.'},429);
     }
-    if (url.pathname === '/mcp') {
+    if (isMcp) {
+      const { key, mcpUrl } = extractKey(request);
+      if (!key) return keyRejected(env, 'KEY_REQUIRED');
+      const keyHash = await hashKey(key);
+      const verified = await keyCall(env, '/verify', keyHash);
+      if (verified.status === 401) return keyRejected(env, 'KEY_INVALID');
+      if (verified.status === 429) return json({ error: 'KEY_DAILY_REQUESTS', message: 'Daily request quota for this key reached; retry tomorrow UTC.' }, 429);
+      if (!verified.ok) return json({ error: 'KEY_VERIFY_FAILED' }, 503);
+      if (!await budget(env)) return json({error:'DAILY_REQUEST_BUDGET',message:'Public daily request quota reached; use local MCP or retry tomorrow UTC.'},429);
       const adapter = {
         renderMode: 'browser-worker: user opens renderUrl, renders and uploads public expiring WAV',
         timbreInspection: 'static',
         renderLimits: { ...LIMITS, outputBytes: CLOUD_BYTES, dailyRequests:DAILY_REQUESTS, dailyJobs:DAILY_JOBS, dailyAudioBytes:DAILY_AUDIO_BYTES },
         async render(project, options) {
           validateProject(project); const plan = cloudPlan(project, options), id = crypto.randomUUID();
+          const reserved = await keyCall(env, '/reserve-job', keyHash);
+          if (reserved.status === 429) throw new Error('KEY_DAILY_JOBS: daily render quota for this key reached; retry tomorrow UTC');
+          if (!reserved.ok) throw new Error('Could not reserve render job for this key');
           if (!await budget(env,plan.bytes)) throw new Error('DAILY_RENDER_BUDGET: public daily render quota reached; use local MCP or retry tomorrow UTC');
           const response = await stub(env, id).fetch('https://job/create', { method: 'POST', body: JSON.stringify({ id, project, options, plan, origin: url.origin }) });
           if (!response.ok) throw new Error('Could not create render job');
@@ -50,7 +67,7 @@ export default {
         },
         async result(id) { if (!UUID.test(id)) throw new Error('Invalid job ID'); const r = await stub(env, id).fetch('https://job/status'); const value = await r.json(); if (!r.ok) throw new Error(value.error); return value; },
       };
-      return createMcpHandler(() => createServer(adapter), { legacy: 'stateless', maxRequestBodySize: LIMITS.jsonBytes }).fetch(request);
+      return createMcpHandler(() => createServer(adapter), { legacy: 'stateless', maxRequestBodySize: LIMITS.jsonBytes }).fetch(new Request(mcpUrl, request));
     }
     const m = url.pathname.match(/^\/jobs\/([a-f0-9-]{36})(?:\/(audio|project))?$/);
     if (m) {

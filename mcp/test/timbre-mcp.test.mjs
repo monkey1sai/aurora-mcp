@@ -218,6 +218,10 @@ test('Cloudflare Worker isolation: zero Synth or wavetable instantiation across 
         idFromName(n) { return n; },
         get() { return { async fetch() { return new Response(JSON.stringify({ status: 'reserved' }), { status: 200 }); } }; },
       },
+      KEYS: {
+        idFromName(n) { return n; },
+        get() { return { async fetch() { return Response.json({ kind: 'owner', orderId: null }); } }; },
+      },
       ASSETS: { async fetch() { return new Response('ok'); } },
     };
 
@@ -227,6 +231,7 @@ test('Cloudflare Worker isolation: zero Synth or wavetable instantiation across 
         headers: {
           'content-type': 'application/json',
           'accept': 'application/json, text/event-stream',
+          'authorization': 'Bearer aur_test',
         },
         body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
       });
