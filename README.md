@@ -2,7 +2,7 @@
 
 這是 [pixbvr/aurora-synth](https://github.com/pixbvr/aurora-synth) 的獨立 fork，基於 `aa204456bfbfff49f79322bfea4673f22d4b4de3`。保留完整合成器，新增標準 MCP server、五軸創作模型、音樂／音效編輯及 WAV 匯出。
 
-**目前發布狀態：本機實作與驗收；尚未部署新的公開 MCP endpoint。** 原公開站 `https://aurora-synth.xshiujj.workers.dev/` 不代表本 fork 已發布。
+**目前發布狀態：公開 MCP endpoint 已部署於 Cloudflare Workers：`https://aurora-mcp.xshiujj.workers.dev/mcp`**（2026-12-02 線上確認：`/health` ok、43 tools、render 模式 `browser-worker`）。雲端渲染需使用者開啟 renderUrl 操作，並非無人值守；匿名公開、無 OAuth。原公開站 `https://aurora-synth.xshiujj.workers.dev/` 是上游靜態合成器，與本 worker 分開。
 
 - `npm ci --ignore-scripts`：安裝固定版本的 MCP runtime 與測試依賴。
 - `npm run mcp:stdio`：AI client 透過 stdio 操作，Node worker 自動產生 WAV。

@@ -25,3 +25,13 @@
 來源以最後核對的Git snapshot及manifest為準；較早來源hash不證明遠端版本。原checkout既有3個untracked發布檔案保持原狀，新實作在獨立fork。
 
 截圖：[Cloud本機完成](evidence/cloud-local-ready.png)。音訊：[Node Whoosh](evidence/starship-whoosh.wav)、[新版Cloud Whoosh](evidence/cloud-quota-whoosh.wav)。生成資料不含私人素材。
+
+## 部署後補記（2026-12-02）
+
+本文件上方為 2026-10-02 的驗收快照。之後 `aurora-mcp` worker 已部署至 `https://aurora-mcp.xshiujj.workers.dev`，2026-12-02 以瀏覽器對線上站做唯讀檢查：
+
+- `/health` 回 `{"status":"ok","mcp":"/mcp","render":"browser-worker",...}`。
+- `/mcp` initialize 200（serverInfo `aurora-mcp` 1.0.0），tools/list 200 共 43 tools，含 `design_timbre`、`layer_timbre`、`polish_timbre`、`inspect_timbre`；`get_capabilities` 200。
+- `/studio.html`、`/index.html` 200。
+
+未驗證：線上部署對應的確切 commit（worker 未回報版本）、雲端 render job 端到端流程、公開 Chrome 驗收。上方「未通過與限制」中除「公開端點未部署」外，其餘限制仍適用。
