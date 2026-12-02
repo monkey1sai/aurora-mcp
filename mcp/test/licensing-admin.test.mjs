@@ -171,3 +171,17 @@ test('import-csv skips known orders without calling issue', async () => {
   assert.equal(res.skipped, 1); assert.equal(res.issued, 0);
   assert.ok(!keyCalls.includes('issue')); assert.equal(keyCalls.filter((c) => c === 'known').length, 1);
 });
+
+test('GET /admin serves the admin page with CSP, no token leak, and no innerHTML', async () => {
+  const env = makeEnv();
+  const res = await worker.fetch(new Request('https://aurora.example/admin'), env);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/html/);
+  assert.equal(res.headers.get('content-security-policy'), "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'");
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+  const html = await res.text();
+  for (const needle of ['管理', 'import-csv', 'owner-key']) assert.ok(html.includes(needle), needle);
+  assert.ok(!html.includes(TOKEN));
+  assert.ok(!html.includes('innerHTML') && !html.includes('insertAdjacentHTML'));
+  assert.ok(!/https?:\/\//.test(html), 'no external resources');
+});

@@ -1,14 +1,14 @@
 // Creator-only admin API: bearer auth, routing, and calls into the key store / delivery.
 import { safeEqual } from './keys.mjs';
 import { parseOrderCsv } from './csv.mjs';
+import { ADMIN_HTML } from './admin-page.mjs';
 import { issueAndDeliver, rotateAndDeliver } from './deliver.mjs';
 
 export const MAX_CSV_BYTES = 1000000;
 // Worker subrequest cap (Free plan: 50). Each new issuance may cost issue + mail + delivery + pending-add.
 export const IMPORT_SUBREQUEST_BUDGET = 45;
 const ISSUE_COST = 4;
-// Placeholder shell; Task 6 replaces this constant with the real admin page.
-export const ADMIN_PAGE = '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Aurora Admin</title></head><body><h1>Aurora Admin</h1><p>Admin page not installed yet.</p></body></html>';
+const ADMIN_CSP = "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'";
 
 const json = (data, status = 200) => Response.json(data, { status, headers: { 'cache-control': 'no-store' } });
 const fail = (error, status) => json({ error }, status);
@@ -106,7 +106,7 @@ export async function handleAdmin(request, env) {
   const url = new URL(request.url), path = url.pathname;
   if (path === '/admin' || path === '/admin/') {
     if (request.method !== 'GET' && request.method !== 'HEAD') return fail('METHOD_NOT_ALLOWED', 405);
-    return new Response(ADMIN_PAGE, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } });
+    return new Response(ADMIN_HTML, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': ADMIN_CSP } });
   }
   if (!path.startsWith('/admin/api/')) return path.startsWith('/admin/') ? fail('NOT_FOUND', 404) : null;
   if (!env.ADMIN_TOKEN) return fail('ADMIN_NOT_CONFIGURED', 503);
