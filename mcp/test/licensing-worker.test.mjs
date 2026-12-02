@@ -3,16 +3,8 @@ import assert from 'node:assert/strict';
 import worker, { RenderJob, AdmissionBudget, KeyStore } from '../cloud-worker.mjs';
 import { designSfx } from '../../src/creation/compose.js';
 import { hashKey } from '../licensing/keys.mjs';
-import { Storage } from './fake-storage.mjs';
+import { ns } from './fake-env.mjs';
 
-const ns = (Cls) => {
-  const instances = new Map();
-  const instanceFor = (id) => {
-    if (!instances.has(id)) { const state = { storage: new Storage() }; instances.set(id, { state, obj: new Cls(state) }); }
-    return instances.get(id);
-  };
-  return { idFromName: (n) => n, get: (id) => ({ fetch: (input, init) => instanceFor(id).obj.fetch(new Request(input, init)) }), instanceFor };
-};
 const makeEnv = () => ({
   LIMITER: { limit: async () => ({ success: true }) },
   ASSETS: { fetch: async () => new Response('nf', { status: 404 }) },

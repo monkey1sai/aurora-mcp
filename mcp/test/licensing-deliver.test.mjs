@@ -1,0 +1,119 @@
+import test, { afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { KeyStore } from '../licensing/key-store.mjs';
+import { buildKeyEmail, sendMail, notifyOwner } from '../licensing/mailer.mjs';
+import { issueAndDeliver, rotateAndDeliver } from '../licensing/deliver.mjs';
+import { ns } from './fake-env.mjs';
+
+const realFetch = globalThis.fetch;
+const realError = console.error;
+afterEach(() => { globalThis.fetch = realFetch; console.error = realError; });
+
+const makeEnv = (extra = {}) => ({ KEYS: ns(KeyStore), RESEND_API_KEY: 're_test', MAIL_FROM: 'Aurora <k@example.com>', ...extra });
+const stubFetch = (status = 200) => {
+  const calls = [];
+  globalThis.fetch = async (url, init) => { calls.push({ url, init, body: JSON.parse(init.body) }); return new Response('secret-body', { status }); };
+  return calls;
+};
+const keys = (env) => env.KEYS.get('keys');
+const post = (env, route, body) => keys(env).fetch('https://keys/' + route, { method: 'POST', body: JSON.stringify(body) });
+const list = async (env) => (await post(env, 'list', {})).json();
+const input = { orderId: 'ord-1', email: 'buyer@example.com', source: 'manual', origin: 'https://aurora.example' };
+
+test('issueAndDeliver sends once per order', async () => {
+  const env = makeEnv(); const calls = stubFetch();
+  const first = await issueAndDeliver(env, input);
+  const second = await issueAndDeliver(env, input);
+  assert.deepEqual(first, { created: true, delivery: 'sent' });
+  assert.equal(second.created, false);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'https://api.resend.com/emails');
+  assert.equal(calls[0].init.headers.authorization, 'Bearer re_test');
+  assert.deepEqual(calls[0].body.to, ['buyer@example.com']);
+  assert.match(calls[0].body.text, /aur_/);
+  assert.equal((await list(env)).keys[0].delivery, 'sent');
+});
+
+test('orderId is trimmed before issuing', async () => {
+  const env = makeEnv(); stubFetch();
+  await issueAndDeliver(env, { ...input, orderId: '  ord-1  ' });
+  assert.equal((await list(env)).keys[0].orderId, 'ord-1');
+});
+
+test('invalid order throws INVALID_ORDER without sending', async () => {
+  const env = makeEnv(); const calls = stubFetch();
+  await assert.rejects(issueAndDeliver(env, { ...input, email: 'not-an-email' }), /^Error: INVALID_ORDER/);
+  assert.equal(calls.length, 0);
+});
+
+test('send failure records delivery failed and a pending item', async () => {
+  const env = makeEnv(); const calls = stubFetch(500);
+  const r = await issueAndDeliver(env, input);
+  assert.deepEqual(r, { created: true, delivery: 'failed' });
+  const key = calls[0].body.text.match(/aur_[A-Za-z0-9_-]+/)[0];
+  const l = await list(env);
+  assert.equal(l.keys[0].delivery, 'failed');
+  assert.equal(l.pending.length, 1);
+  assert.equal(l.pending[0].reason, 'DELIVERY_FAILED');
+  assert.equal(l.pending[0].orderId, 'ord-1');
+  const dump = JSON.stringify(l);
+  assert.ok(!dump.includes(key));
+  assert.ok(!dump.includes('secret-body'));
+  assert.match(l.keys[0].deliveryError, /500/);
+});
+
+test('rotateAndDeliver mails the new key and records delivery', async () => {
+  const env = makeEnv(); const calls = stubFetch();
+  await issueAndDeliver(env, input);
+  const r = await rotateAndDeliver(env, { orderId: 'ord-1', origin: input.origin });
+  assert.deepEqual(r, { delivery: 'sent' });
+  assert.equal(calls.length, 2);
+  assert.notEqual(calls[0].body.text.match(/aur_[A-Za-z0-9_-]+/)[0], calls[1].body.text.match(/aur_[A-Za-z0-9_-]+/)[0]);
+  assert.equal((await list(env)).keys[0].delivery, 'sent');
+});
+
+test('rotateAndDeliver failure is tracked; unknown order throws', async () => {
+  const env = makeEnv(); stubFetch();
+  await issueAndDeliver(env, input);
+  stubFetch(502);
+  assert.deepEqual(await rotateAndDeliver(env, { orderId: 'ord-1', origin: input.origin }), { delivery: 'failed' });
+  const l = await list(env);
+  assert.equal(l.keys[0].delivery, 'failed');
+  assert.equal(l.pending.length, 1);
+  await assert.rejects(rotateAndDeliver(env, { orderId: 'nope', origin: input.origin }), /ORDER_NOT_FOUND/);
+});
+
+test('buildKeyEmail contains endpoint, both config styles and limits', () => {
+  const { subject, text, html } = buildKeyEmail({ key: 'aur_abc123', endpoint: 'https://aurora.example/mcp', purchaseUrl: 'https://shop.example/a' });
+  assert.ok(subject);
+  for (const part of ['https://aurora.example/mcp', 'Authorization: Bearer aur_abc123', '/mcp/k/aur_abc123', '10', '500', 'aur_abc123']) {
+    assert.ok(text.includes(part), part);
+    assert.ok(html.includes(part), 'html ' + part);
+  }
+  assert.ok(text.includes('https://shop.example/a'));
+  assert.ok(!buildKeyEmail({ key: 'aur_x', endpoint: 'https://a/mcp' }).text.includes('undefined'));
+});
+
+test('sendMail throws MAIL_NOT_CONFIGURED before any fetch', async () => {
+  const calls = stubFetch();
+  await assert.rejects(sendMail({ MAIL_FROM: 'x@y.z' }, { to: 'a@b.co', subject: 's', text: 't', html: 'h' }), /MAIL_NOT_CONFIGURED/);
+  await assert.rejects(sendMail({ RESEND_API_KEY: 'k' }, { to: 'a@b.co', subject: 's', text: 't', html: 'h' }), /MAIL_NOT_CONFIGURED/);
+  assert.equal(calls.length, 0);
+});
+
+test('sendMail error carries status only', async () => {
+  stubFetch(403);
+  await assert.rejects(sendMail(makeEnv(), { to: 'a@b.co', subject: 's', text: 'aur_secret', html: 'h' }), (e) => e.message === 'MAIL_FAILED: HTTP 403');
+});
+
+test('notifyOwner is silent without OWNER_EMAIL and never throws', async () => {
+  const calls = stubFetch();
+  await notifyOwner(makeEnv(), { subject: 's', text: 't' });
+  assert.equal(calls.length, 0);
+  await notifyOwner(makeEnv({ OWNER_EMAIL: 'o@example.com' }), { subject: 's', text: 't' });
+  assert.deepEqual(calls[0].body.to, ['o@example.com']);
+  stubFetch(500);
+  const logged = []; console.error = (m) => logged.push(m);
+  await notifyOwner(makeEnv({ OWNER_EMAIL: 'o@example.com' }), { subject: 's', text: 't' });
+  assert.deepEqual(logged, ['notifyOwner failed: MAIL_FAILED: HTTP 500']);
+});
