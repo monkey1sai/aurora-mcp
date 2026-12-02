@@ -65,7 +65,7 @@ test('import-csv issues only new orders', async () => {
   await store(env, 'issue', { orderId: 'O1', email: 'a@b.com', source: 'email' });
   const res = await api(env, 'import-csv', { body: HEADER + 'O1,d,a@b.com,n\r\nO2,d,c@d.com,n\r\n' });
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { issued: 1, skipped: 1, rejected: [], remaining: 0 });
+  assert.deepEqual(await res.json(), { issued: 1, undelivered: 0, skipped: 1, rejected: [], remaining: 0, productFilter: false });
   assert.equal(mail.length, 1);
   assert.equal((await list(env)).keys.find((k) => k.orderId === 'O2').source, 'csv');
 });
@@ -88,7 +88,7 @@ test('import-csv continues after a row throws and ISSUE_FAILED leaks no key', as
   env.KEYS.get = (id) => { const s = real(id); return { fetch: (u, i) => (String(u).endsWith('/issue') && ++n === 1 ? Promise.resolve(new Response('{}', { status: 500 })) : s.fetch(u, i)) }; };
   const res = await api(env, 'import-csv', { body: HEADER + 'O1,d,a@b.com,n\r\nO2,d,c@d.com,n\r\n' });
   const body = await res.json();
-  assert.deepEqual(body, { issued: 1, skipped: 0, rejected: [{ line: 2, reason: 'ISSUE_FAILED' }], remaining: 0 });
+  assert.deepEqual(body, { issued: 1, undelivered: 0, skipped: 0, rejected: [{ line: 2, reason: 'ISSUE_FAILED' }], remaining: 0, productFilter: false });
   assert.ok(!JSON.stringify(body).includes('aur_'));
 });
 
@@ -177,11 +177,68 @@ test('GET /admin serves the admin page with CSP, no token leak, and no innerHTML
   const res = await worker.fetch(new Request('https://aurora.example/admin'), env);
   assert.equal(res.status, 200);
   assert.match(res.headers.get('content-type'), /text\/html/);
-  assert.equal(res.headers.get('content-security-policy'), "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'");
+  assert.equal(res.headers.get('content-security-policy'), "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'");
   assert.equal(res.headers.get('cache-control'), 'no-store');
   const html = await res.text();
   for (const needle of ['管理', 'import-csv', 'owner-key']) assert.ok(html.includes(needle), needle);
   assert.ok(!html.includes(TOKEN));
   assert.ok(!html.includes('innerHTML') && !html.includes('insertAdjacentHTML'));
   assert.ok(!/https?:\/\//.test(html), 'no external resources');
+});
+
+const PHEADER = '訂單編號,成立時間,狀態,商品ID,商品名稱,金額,幣別,Email,姓名,電話\r\n';
+const prow = (id, status, product, email) => `${id},d,${status},${product},n,1,TWD,${email},x,0\r\n`;
+
+test('parseOrderCsv product filter runs before dedup', () => {
+  const csv = PHEADER + prow('O1', '成功', 'P-OTHER', 'a@b.com') + prow('O1', '成功', 'P-1', 'a@b.com');
+  const out = parseOrderCsv(csv, { productId: 'P-1' });
+  assert.deepEqual(out.rows, [{ orderId: 'O1', email: 'a@b.com' }]);
+  assert.deepEqual(out.rejected, [{ line: 2, reason: 'OTHER_PRODUCT' }]);
+  assert.equal(parseOrderCsv(csv).rows.length, 1);
+});
+
+test('parseOrderCsv PRODUCT_COLUMN_MISSING when product configured', () => {
+  const out = parseOrderCsv(HEADER + 'O1,d,a@b.com,n\r\nO2,d,c@d.com,n\r\n', { productId: 'P-1' });
+  assert.deepEqual(out.rows, []);
+  assert.deepEqual(out.rejected.map((r) => r.reason), ['PRODUCT_COLUMN_MISSING', 'PRODUCT_COLUMN_MISSING']);
+});
+
+test('parseOrderCsv rejects non-effective statuses only', () => {
+  const csv = PHEADER + prow('O1', '已退款', 'P-1', 'a@b.com') + prow('O2', 'Failed', 'P-1', 'b@b.com') + prow('O3', '付款失敗', 'P-1', 'c@b.com') + prow('O4', '已完成', 'P-1', 'd@b.com');
+  const out = parseOrderCsv(csv, { productId: 'P-1' });
+  assert.deepEqual(out.rows.map((r) => r.orderId), ['O4']);
+  assert.deepEqual(out.rejected.map((r) => r.reason), ['STATUS_NOT_EFFECTIVE', 'STATUS_NOT_EFFECTIVE', 'STATUS_NOT_EFFECTIVE']);
+});
+
+test('import-csv filters by PORTALY_PRODUCT_ID and reports productFilter', async () => {
+  const env = makeEnv({ PORTALY_PRODUCT_ID: 'P-1' }); const mail = stubMail();
+  const csv = PHEADER + prow('O1', '成功', 'P-OTHER', 'a@b.com') + prow('O1', '成功', 'P-1', 'a@b.com') + prow('O2', '退款', 'P-1', 'c@d.com');
+  const body = await (await api(env, 'import-csv', { body: csv })).json();
+  assert.equal(body.productFilter, true); assert.equal(body.issued, 1);
+  assert.deepEqual(body.rejected.map((r) => r.reason), ['OTHER_PRODUCT', 'STATUS_NOT_EFFECTIVE']);
+  assert.equal(mail.length, 1);
+});
+
+test('import-csv treats placeholder PORTALY_PRODUCT_ID as unconfigured', async () => {
+  const env = makeEnv({ PORTALY_PRODUCT_ID: 'set-before-deploy' }); stubMail();
+  const body = await (await api(env, 'import-csv', { body: PHEADER + prow('O1', '成功', 'P-X', 'a@b.com') })).json();
+  assert.equal(body.productFilter, false); assert.equal(body.issued, 1);
+});
+
+test('import-csv counts created-but-undelivered', async () => {
+  const env = makeEnv(); stubMail(500);
+  const body = await (await api(env, 'import-csv', { body: HEADER + 'O1,d,a@b.com,n\r\n' })).json();
+  assert.equal(body.issued, 1); assert.equal(body.undelivered, 1);
+});
+
+test('admin mails use PUBLIC_ORIGIN when configured, request origin otherwise', async () => {
+  const env = makeEnv({ PUBLIC_ORIGIN: 'https://public.example/' }); const mail = stubMail();
+  await api(env, 'import-csv', { body: HEADER + 'O1,d,a@b.com,n\r\n' });
+  assert.ok(mail[0].body.text.includes('https://public.example/mcp'));
+  assert.ok(!mail[0].body.text.includes('https://public.example//'));
+  await api(env, 'resend', { body: { orderId: 'O1' } });
+  assert.ok(mail[1].body.text.includes('https://public.example/mcp/k/'));
+  const env2 = makeEnv({ PUBLIC_ORIGIN: 'set-before-deploy' }); const mail2 = stubMail();
+  await api(env2, 'import-csv', { body: HEADER + 'O1,d,a@b.com,n\r\n' });
+  assert.ok(mail2[0].body.text.includes('https://aurora.example/mcp'));
 });

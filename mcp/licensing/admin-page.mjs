@@ -203,6 +203,12 @@ export const ADMIN_HTML = String.raw`<!doctype html>
   function renderImport(d) {
     var out = $('import-out'); clear(out);
     out.appendChild(el('p', '新發放 ' + d.issued + '、略過 ' + d.skipped + '、拒絕 ' + (d.rejected || []).length + '、尚待處理 ' + d.remaining, 'ok'));
+    if (d.productFilter === false) {
+      out.appendChild(el('p', '警告：尚未設定 PORTALY_PRODUCT_ID，未依商品篩選。其他商品的訂單也會被發放金鑰，請確認匯出檔只含本商品。', 'warn'));
+    }
+    if (d.undelivered > 0) {
+      out.appendChild(el('p', '其中 ' + d.undelivered + ' 筆金鑰已建立但寄送失敗，請至待處理清單重新寄送。', 'warn'));
+    }
     if (d.remaining > 0) {
       out.appendChild(el('p', '本次還有 ' + d.remaining + ' 筆未處理（受單次請求上限限制）。請再次匯入同一份檔案以繼續，已發放的訂單會自動略過。', 'warn'));
     }

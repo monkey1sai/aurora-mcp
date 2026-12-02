@@ -4,6 +4,7 @@ import { validateProject, LIMITS } from '../src/creation/project.js';
 import { renderPlan } from '../src/creation/render.js';
 import { extractKey, hashKey } from './licensing/keys.mjs';
 import { handleAdmin } from './licensing/admin.mjs';
+import { configured } from './licensing/config.mjs';
 import { handleInboundEmail } from './licensing/inbound.mjs';
 export { KeyStore } from './licensing/key-store.mjs';
 const UUID = /^[a-f0-9-]{36}$/;
@@ -20,7 +21,7 @@ const json = (data, status = 200) => Response.json(data, { status, headers: { 'c
 const keyStore = (env) => env.KEYS.get(env.KEYS.idFromName('keys'));
 const keyCall = (env, route, hash) => keyStore(env).fetch('https://keys' + route, { method: 'POST', body: JSON.stringify({ hash }) });
 const KEY_MESSAGE = 'A purchased Aurora key is required. Send Authorization: Bearer <key> or use /mcp/k/<key>.';
-const keyRejected = (env, error) => json({ error, message: KEY_MESSAGE, purchaseUrl: env.PURCHASE_URL }, 401);
+const keyRejected = (env, error) => json({ error, message: KEY_MESSAGE, ...(configured(env.PURCHASE_URL) ? { purchaseUrl: env.PURCHASE_URL } : {}) }, 401);
 const stub = (env, id) => env.JOBS.get(env.JOBS.idFromName(id));
 async function boundedBody(request, maximum) {
   const announced = Number(request.headers.get('content-length')); if (announced > maximum) throw new Error('Request exceeds byte budget');

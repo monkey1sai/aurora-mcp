@@ -36,10 +36,10 @@ async function findRecord(txn, hash) {
   return (await txn.get('key:' + hash)) || null;
 }
 
-async function createKeyRecord(txn, record) {
-  const key = generateKey(), hash = await hashKey(key);
-  await txn.put('key:' + hash, record);
-  return { key, hash };
+// Hashing is not a storage operation, so it must finish before the first transactional read.
+async function newKey() {
+  const key = generateKey();
+  return { key, hash: await hashKey(key) };
 }
 
 const ROUTES = {
@@ -70,8 +70,9 @@ const ROUTES = {
   async '/issue'(txn, { orderId, email, source }) {
     const e = validEmail(email);
     if (!isText(orderId) || !e || !SOURCES.has(source)) return invalid();
+    const { key, hash } = await newKey();
     if (await txn.get('order:' + orderId)) return json({ created: false });
-    const { key, hash } = await createKeyRecord(txn, {
+    await txn.put('key:' + hash, {
       kind: 'buyer', orderId, email: e, status: 'active', source, delivery: 'pending', createdAt: new Date().toISOString(),
     });
     await txn.put('order:' + orderId, hash);
@@ -80,12 +81,13 @@ const ROUTES = {
 
   async '/rotate'(txn, { orderId }) {
     if (!isText(orderId)) return invalid();
+    const { key, hash } = await newKey();
     const oldHash = await txn.get('order:' + orderId);
     const rec = oldHash && await txn.get('key:' + oldHash);
     if (!rec) return json({ error: 'NOT_FOUND' }, 404);
     const next = { ...rec, status: 'active', delivery: 'pending' };
     delete next.deliveryError;
-    const { key, hash } = await createKeyRecord(txn, next);
+    await txn.put('key:' + hash, next);
     await txn.delete('key:' + oldHash);
     await txn.delete('usage:' + oldHash);
     await txn.put('order:' + orderId, hash);
@@ -120,8 +122,9 @@ const ROUTES = {
   },
 
   async '/owner'(txn) {
+    const { key, hash } = await newKey();
     const oldHash = await txn.get('owner');
-    const { key, hash } = await createKeyRecord(txn, {
+    await txn.put('key:' + hash, {
       kind: 'owner', orderId: null, email: null, status: 'active', source: 'manual', delivery: 'sent', createdAt: new Date().toISOString(),
     });
     if (oldHash) { await txn.delete('key:' + oldHash); await txn.delete('usage:' + oldHash); }

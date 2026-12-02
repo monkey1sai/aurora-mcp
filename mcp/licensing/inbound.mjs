@@ -3,10 +3,9 @@
 import { issueAndDeliver } from './deliver.mjs';
 import { notifyOwner } from './mailer.mjs';
 import { normalizeEmail } from './keys.mjs';
+import { configured } from './config.mjs';
 
 const MAX_RAW = 1_000_000;
-const PLACEHOLDER = 'set-before-deploy';
-const configured = (v) => typeof v === 'string' && v.trim() !== '' && v.trim() !== PLACEHOLDER;
 
 // ---- MIME decoding ----------------------------------------------------------------------------
 const toBinary = (bytes) => { let s = ''; for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode(...bytes.subarray(i, i + 8192)); return s; };

@@ -1,5 +1,5 @@
 const KEY_PREFIX = 'aur_';
-const PATH_KEY = /^\/mcp\/k\/([A-Za-z0-9_-]+)$/;
+const PATH_KEY = /^\/mcp\/k\/([A-Za-z0-9_-]+)\/?$/;
 const encoder = new TextEncoder();
 
 const toBase64Url = (bytes) =>

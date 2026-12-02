@@ -24,15 +24,26 @@ function records(text) {
 }
 
 // `lines[i]` is the physical CSV line of `rows[i]`.
-export function parseOrderCsv(text) {
+const STATUS_NOT_EFFECTIVE = /退款|失敗|取消|refund|failed|cancel/i;
+
+// options.productId: when set, only rows of that 商品ID are kept (filter runs before orderId dedup).
+export function parseOrderCsv(text, { productId } = {}) {
   const all = records(String(text).replace(/^\uFEFF/, ''));
   if (!all.length) return { rows: [], rejected: [], lines: [] };
   const header = all[0].cells.map((h) => h.trim().toLowerCase());
   const idCol = header.findIndex((h) => h.includes('訂單編號'));
   const emailCol = header.findIndex((h) => h.includes('email'));
   if (idCol < 0) return { rows: [], lines: [], rejected: all.slice(1).map(({ line }) => ({ line, reason: 'ORDER_ID_COLUMN_MISSING' })).concat(all.length === 1 ? [{ line: 1, reason: 'ORDER_ID_COLUMN_MISSING' }] : []) };
+  const productCol = header.findIndex((h) => h.includes('商品id'));
+  const statusCol = header.findIndex((h) => h.includes('狀態'));
+  const wantedProduct = typeof productId === 'string' ? productId.trim() : '';
   const rows = [], lines = [], rejected = [], seen = new Set();
   for (const { line, cells } of all.slice(1)) {
+    if (wantedProduct) {
+      if (productCol < 0) { rejected.push({ line, reason: 'PRODUCT_COLUMN_MISSING' }); continue; }
+      if ((cells[productCol] || '').trim() !== wantedProduct) { rejected.push({ line, reason: 'OTHER_PRODUCT' }); continue; }
+    }
+    if (statusCol >= 0 && STATUS_NOT_EFFECTIVE.test(cells[statusCol] || '')) { rejected.push({ line, reason: 'STATUS_NOT_EFFECTIVE' }); continue; }
     const orderId = (cells[idCol] || '').trim();
     if (!orderId) { rejected.push({ line, reason: 'ORDER_ID_EMPTY' }); continue; }
     const email = emailCol < 0 ? '' : normalizeEmail(cells[emailCol] || '');

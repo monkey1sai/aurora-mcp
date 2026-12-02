@@ -37,6 +37,12 @@ test('no key → 401 KEY_REQUIRED and no budget consumed', async () => {
   assert.equal(await counter(env), undefined);
 });
 
+test('placeholder PURCHASE_URL is omitted from the 401 body', async () => {
+  const env = { ...makeEnv(), PURCHASE_URL: 'set-before-deploy' };
+  const body = await (await rpc(env)).json();
+  assert.equal(body.error, 'KEY_REQUIRED'); assert.ok(!('purchaseUrl' in body));
+});
+
 test('path key works, header wins, invalid header does not fall back to path', async () => {
   const env = makeEnv(); const secret = await issue(env);
   const ok = await rpc(env, { path: '/mcp/k/' + secret });

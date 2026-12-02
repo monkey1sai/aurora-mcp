@@ -101,6 +101,25 @@ test('sendMail throws MAIL_NOT_CONFIGURED before any fetch', async () => {
   assert.equal(calls.length, 0);
 });
 
+test('placeholder MAIL_FROM is MAIL_NOT_CONFIGURED without fetch', async () => {
+  const calls = stubFetch();
+  await assert.rejects(sendMail(makeEnv({ MAIL_FROM: 'set-before-deploy' }), { to: 'a@b.co', subject: 's', text: 't', html: 'h' }), /MAIL_NOT_CONFIGURED/);
+  assert.equal(calls.length, 0);
+});
+
+test('reply_to is OWNER_EMAIL only when configured', async () => {
+  const calls = stubFetch();
+  await sendMail(makeEnv({ OWNER_EMAIL: 'o@example.com' }), { to: 'a@b.co', subject: 's', text: 't', html: 'h' });
+  assert.equal(calls[0].body.reply_to, 'o@example.com');
+  await sendMail(makeEnv({ OWNER_EMAIL: 'set-before-deploy' }), { to: 'a@b.co', subject: 's', text: 't', html: 'h' });
+  assert.ok(!('reply_to' in calls[1].body));
+});
+
+test('unconfigured PURCHASE_URL is omitted from the key mail', () => {
+  const { text, html } = buildKeyEmail({ key: 'aur_x', endpoint: 'https://a/mcp', purchaseUrl: 'set-before-deploy' });
+  assert.ok(!text.includes('set-before-deploy') && !html.includes('set-before-deploy'));
+});
+
 test('sendMail error carries status only', async () => {
   stubFetch(403);
   await assert.rejects(sendMail(makeEnv(), { to: 'a@b.co', subject: 's', text: 'aur_secret', html: 'h' }), (e) => e.message === 'MAIL_FAILED: HTTP 403');

@@ -17,6 +17,9 @@ test('extractKey prefers header over path and strips path key', () => {
   assert.equal(extractKey(new Request('https://h/mcp')).key, null);
   assert.equal(extractKey(new Request('https://h/mcp', { headers: { authorization: 'Basic abc' } })).key, null);
 });
+test('extractKey accepts a trailing slash after the path key', () => {
+  assert.deepEqual(extractKey(new Request('https://h/mcp/k/aur_PATH/?x=1')), { key: 'aur_PATH', source: 'path', mcpUrl: 'https://h/mcp?x=1' });
+});
 test('extractKey plain /mcp keeps url unchanged with null source', () => {
   assert.deepEqual(extractKey(new Request('https://h/mcp?a=1')), { key: null, source: null, mcpUrl: 'https://h/mcp?a=1' });
 });

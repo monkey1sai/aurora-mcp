@@ -1,5 +1,6 @@
 // Creator-only admin API: bearer auth, routing, and calls into the key store / delivery.
 import { safeEqual } from './keys.mjs';
+import { configured } from './config.mjs';
 import { parseOrderCsv } from './csv.mjs';
 import { ADMIN_HTML } from './admin-page.mjs';
 import { issueAndDeliver, rotateAndDeliver } from './deliver.mjs';
@@ -8,7 +9,7 @@ export const MAX_CSV_BYTES = 1000000;
 // Worker subrequest cap (Free plan: 50). Each new issuance may cost issue + mail + delivery + pending-add.
 export const IMPORT_SUBREQUEST_BUDGET = 45;
 const ISSUE_COST = 4;
-const ADMIN_CSP = "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'";
+const ADMIN_CSP = "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'";
 
 const json = (data, status = 200) => Response.json(data, { status, headers: { 'cache-control': 'no-store' } });
 const fail = (error, status) => json({ error }, status);
@@ -33,8 +34,9 @@ async function importCsv(request, env, origin) {
   if (announced > MAX_CSV_BYTES) return fail('PAYLOAD_TOO_LARGE', 413);
   const body = new Uint8Array(await request.arrayBuffer());
   if (body.length > MAX_CSV_BYTES) return fail('PAYLOAD_TOO_LARGE', 413);
-  const { rows, rejected, lines } = parseOrderCsv(new TextDecoder().decode(body));
-  let issued = 0, skipped = 0, used = 0, remaining = 0;
+  const productFilter = configured(env.PORTALY_PRODUCT_ID);
+  const { rows, rejected, lines } = parseOrderCsv(new TextDecoder().decode(body), productFilter ? { productId: env.PORTALY_PRODUCT_ID } : {});
+  let issued = 0, undelivered = 0, skipped = 0, used = 0, remaining = 0;
   const empty = rejected.filter((r) => r.reason === 'ORDER_ID_EMPTY').map((r) => r.line);
   if (empty.length) {
     used++;
@@ -53,12 +55,12 @@ async function importCsv(request, env, origin) {
     used += ISSUE_COST;
     try {
       const result = await issueAndDeliver(env, { orderId, email, source: 'csv', origin });
-      if (result.created) issued++; else skipped++;
+      if (result.created) { issued++; if (result.delivery === 'failed') undelivered++; } else skipped++;
     } catch {
       rejected.push({ line: lines[i], reason: 'ISSUE_FAILED' });
     }
   }
-  return json({ issued, skipped, rejected, remaining });
+  return json({ issued, undelivered, skipped, rejected, remaining, productFilter });
 }
 
 const ROUTES = {
@@ -115,5 +117,6 @@ export async function handleAdmin(request, env) {
   const route = ROUTES[path.slice('/admin/api/'.length)];
   if (!route) return fail('NOT_FOUND', 404);
   if (request.method !== route.method) return fail('METHOD_NOT_ALLOWED', 405);
-  return route.run(request, env, url.origin);
+  const origin = configured(env.PUBLIC_ORIGIN) ? env.PUBLIC_ORIGIN.trim().replace(/\/+$/, '') : url.origin;
+  return route.run(request, env, origin);
 }
