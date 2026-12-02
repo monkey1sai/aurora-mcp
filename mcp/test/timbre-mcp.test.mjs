@@ -291,3 +291,45 @@ test('Cloudflare Worker isolation: zero Synth or wavetable instantiation across 
   assert.equal(parsed.inspectMode, 'static');
   assert.equal(parsed.polishMode, 'analytical-fallback');
 });
+
+test('nodeAdapter enforces concurrency gate across timbre workers and honors tight timeoutMs with task labels', async () => {
+  const patch = P.patchFromPreset('Aurora Pad');
+
+  // Concurrency gating: concurrent inspectTimbre / calibrateTimbre / render rejects with RENDER_BUSY
+  const busyAdapter = nodeAdapter({ concurrency: 1, timeoutMs: 60000 });
+  try {
+    const first = busyAdapter.inspectTimbre(patch, { sampleRate: 48000, checkMacros: true });
+    await assert.rejects(
+      () => busyAdapter.calibrateTimbre(patch, { sampleRate: 24000 }),
+      err => err.code === 'RENDER_BUSY',
+    );
+    const inspected = await first;
+    assert.equal(inspected.mode, 'acoustic');
+
+    // Slot released after completion -> subsequent sequential calls succeed
+    const calibrated = await busyAdapter.calibrateTimbre(patch, { sampleRate: 24000 });
+    assert.equal(calibrated.mode, 'acoustic');
+    assert.equal(typeof calibrated.converged, 'boolean');
+  } finally {
+    await busyAdapter.close();
+  }
+
+  // Tight timeoutMs is honored (not stretched to 15s) and reports task-specific labels
+  const tightAdapter = nodeAdapter({ concurrency: 1, timeoutMs: 20 });
+  try {
+    const started = Date.now();
+    await assert.rejects(
+      () => tightAdapter.inspectTimbre(patch, { sampleRate: 48000, checkMacros: true }),
+      err => err.code === 'RENDER_TIMEOUT' && /Timbre inspection/.test(err.message),
+    );
+    assert.ok(Date.now() - started < 5000, 'tight timeoutMs should not be clamped up to 15s');
+
+    // Slot must still be released after timeout
+    await assert.rejects(
+      () => tightAdapter.calibrateTimbre(patch, { sampleRate: 48000 }),
+      err => err.code === 'RENDER_TIMEOUT' && /Timbre calibration/.test(err.message),
+    );
+  } finally {
+    await tightAdapter.close();
+  }
+});

@@ -234,6 +234,48 @@ test('polishTimbre polishes standalone patches and projects with analytical-fall
   assert.equal(acoustic.calibration.applied, true);
   assert.ok(acoustic.calibration.afterLufs >= -20.5 && acoustic.calibration.afterLufs <= -17.5);
   assert.ok(acoustic.calibration.peakDbFS <= -1.0);
+
+  // Issue 1: stale expectedRevision fails fast with REVISION_CONFLICT before invoking calibrator
+  let calibratorCalled = 0;
+  await assert.rejects(
+    () =>
+      polishTimbre(
+        { project: acoustic.project, index: 0, expectedRevision: 0, target: 'pop_gloss', calibrate: true },
+        async p => {
+          calibratorCalled++;
+          return { patch: p, mode: 'acoustic', applied: true };
+        },
+      ),
+    err => err instanceof CreationError && err.code === 'REVISION_CONFLICT',
+  );
+  assert.equal(calibratorCalled, 0, 'calibrator must not be called when expectedRevision is stale');
+
+  // calibrate: false skips calibrator cleanly
+  const uncalibrated = await polishTimbre(
+    { project: acoustic.project, index: 0, expectedRevision: acoustic.project.revision, target: 'pop_gloss', calibrate: false },
+    async p => {
+      calibratorCalled++;
+      return { patch: p, mode: 'acoustic', applied: true };
+    },
+  );
+  assert.equal(calibratorCalled, 0, 'calibrator must not be called when calibrate=false');
+  assert.equal(uncalibrated.calibration.mode, 'skipped');
+  assert.equal(uncalibrated.calibration.applied, false);
+});
+
+test('designTimbre preserves dry drum patches (reverb.on=false) across style coloration fallback and space slider', () => {
+  // (role, style) miss fallback onto tight_pop_kick with mandopop style coloration (space=0.62)
+  const fallbackKick = designTimbre({ role: 'drum', style: 'mandopop', seed: 7 });
+  assert.equal(fallbackKick.archetype.id, 'tight_pop_kick');
+  assert.equal({ ...DEFAULTS, ...fallbackKick.patch.params }['reverb.on'], false);
+
+  // Explicit space slider on dry kick must not turn reverb on
+  const spacedKick = designTimbre({ archetype: 'tight_pop_kick', space: 0.5, seed: 42 });
+  assert.equal({ ...DEFAULTS, ...spacedKick.patch.params }['reverb.on'], false);
+
+  // Roomed snare that explicitly opts into reverb.on=true keeps reverb active
+  const roomSnare = designTimbre({ archetype: 'crisp_pop_snare', space: 0.5, seed: 42 });
+  assert.equal({ ...DEFAULTS, ...roomSnare.patch.params }['reverb.on'], true);
 });
 
 test('compose.js catalog() merges timbreCatalog fields while preserving all existing catalog fields', () => {

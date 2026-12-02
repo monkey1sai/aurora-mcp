@@ -4,7 +4,7 @@
 // inspectTimbreAcoustic() and calibratePatchLoudness() so static analysis
 // never instantiates Synth or wavetables.
 
-import { PARAM_BY_ID, DEFAULTS } from '../dsp/params.js';
+import { DEFAULTS } from '../dsp/params.js';
 import { renderOffline } from '../dsp/synth.js';
 import { PHRASES, DEMO_FOR_CATEGORY, getPhrase, phraseDuration, phraseEnd, phraseToTimedEvents } from '../../tools/phrases.mjs';
 import { validatePatch, copy, bounded, fail } from './project.js';
@@ -949,6 +949,7 @@ function checkPatchMacros(patch, { role, sampleRate, seed }) {
       Math.abs(stereoWidthDelta) >= 0.03;
     const safe =
       pushed.finite &&
+      pushed.m.clipCount === 0 &&
       pushed.peak <= 1.0 &&
       (lufsDelta == null || Math.abs(lufsDelta) <= 5);
 
@@ -1166,10 +1167,12 @@ export function calibratePatchLoudness(
       gainDeltaDb: 0,
       mode: 'acoustic',
       applied: false,
+      converged: false,
     };
   }
 
   for (let pass = 0; pass < 3; pass++) {
+    if (m.lufs == null) break;
     const lufsOk = Math.abs(m.lufs - targetLufs) <= 1.5;
     const peakOk = m.peakDbFS <= maxPeakDbFS;
     if (lufsOk && peakOk) break;
@@ -1180,12 +1183,28 @@ export function calibratePatchLoudness(
     const nextLevel = clamp(curLevel + stepDelta, -36, 6);
     if (Math.abs(nextLevel - curLevel) < 0.05) break;
 
+    const prevLevel = curLevel;
+    const prevM = m;
+    const hadAmpLevel = Object.hasOwn(calibratedPatch.params, 'amp.level');
+    const prevAmpLevel = calibratedPatch.params['amp.level'];
+
     curLevel = Math.round(nextLevel * 100) / 100;
     calibratedPatch.params['amp.level'] = curLevel;
-    m = measure();
+    const nextM = measure();
+    if (nextM.lufs == null && prevM.lufs != null) {
+      curLevel = prevLevel;
+      if (hadAmpLevel) calibratedPatch.params['amp.level'] = prevAmpLevel;
+      else delete calibratedPatch.params['amp.level'];
+      m = prevM;
+      break;
+    }
+    m = nextM;
   }
 
   validatePatch(calibratedPatch);
+
+  const converged = m.lufs != null && Math.abs(m.lufs - targetLufs) <= 1.5 && m.peakDbFS <= maxPeakDbFS;
+  const applied = converged || curLevel !== baseLevel;
 
   return {
     patch: calibratedPatch,
@@ -1194,6 +1213,7 @@ export function calibratePatchLoudness(
     peakDbFS: m.peakDbFS,
     gainDeltaDb: r2(curLevel - baseLevel),
     mode: 'acoustic',
-    applied: true,
+    applied,
+    converged,
   };
 }

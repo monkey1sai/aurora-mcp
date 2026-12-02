@@ -1484,7 +1484,7 @@ function applyQualitativeSliders(values, role, sliders) {
 
   if (sliders.space !== undefined) {
     const d = sliders.space - 0.5;
-    if (!isBass) {
+    if (!isBass && (!isDrum || values['reverb.on'] === true)) {
       values['reverb.on'] = sliders.space > 0.02;
       setBounded(values, 'reverb.mix', clamp((values['reverb.mix'] ?? 0.2) + d * 0.4, 0, 0.6));
       nudgeNorm(values, 'reverb.decay', d * 0.22);
@@ -1778,6 +1778,15 @@ function applyLayerRecipe(values, layer, slot, amount, role) {
 
 // ───────────────────────── Public: layerTimbre ─────────────────────────
 
+function extractTargetPatch(project, index, patch, expectedRevision) {
+  if (patch !== undefined) return validatePatch(copy(patch));
+  validateProject(project);
+  if (expectedRevision !== undefined && expectedRevision !== project.revision) {
+    fail('REVISION_CONFLICT', 'Expected ' + expectedRevision + ', current ' + project.revision);
+  }
+  return validatePatch(copy(track(project, index).patch));
+}
+
 export function layerTimbre({
   project,
   index = 0,
@@ -1797,7 +1806,7 @@ export function layerTimbre({
   bool(overwrite, 'overwrite');
   if (hasProject) bounded(index, 0, 7, 'index', true);
 
-  const sourcePatch = hasPatch ? validatePatch(copy(patch)) : validatePatch(copy(track(validateProject(project), index).patch));
+  const sourcePatch = extractTargetPatch(project, index, patch, expectedRevision);
   const effectiveRole = inferRole(undefined, sourcePatch, project, index);
   const beforeFull = fullParamsOf(sourcePatch);
   const layerSpec = TIMBRE_LAYERS.find(l => l.id === layer);
@@ -1917,7 +1926,7 @@ export async function polishTimbre(
   bool(calibrate, 'calibrate');
   if (hasProject) bounded(index, 0, 7, 'index', true);
 
-  const sourcePatch = hasPatch ? validatePatch(copy(patch)) : validatePatch(copy(track(validateProject(project), index).patch));
+  const sourcePatch = extractTargetPatch(project, index, patch, expectedRevision);
   const effectiveRole = inferRole(role, sourcePatch, project, index);
   const beforeFull = fullParamsOf(sourcePatch);
   const values = { ...beforeFull };
@@ -2040,6 +2049,7 @@ export async function polishTimbre(
       peakDbFS: cal?.peakDbFS ?? null,
       gainDeltaDb: cal?.gainDeltaDb ?? 0,
       applied: Boolean(cal?.applied),
+      ...(cal?.converged !== undefined ? { converged: Boolean(cal.converged) } : {}),
     };
   } else if (calibrate) {
     const analyticalValues = fullParamsOf(polishedPatch);

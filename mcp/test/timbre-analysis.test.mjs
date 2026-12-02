@@ -196,6 +196,7 @@ test('calibratePatchLoudness brings both quiet and loud patches into [-20.5, -17
   const quietRes = calibratePatchLoudness(quietPatch, { sampleRate: 24000 });
   assert.equal(quietRes.mode, 'acoustic');
   assert.equal(quietRes.applied, true);
+  assert.equal(quietRes.converged, true);
   assert.ok(quietRes.beforeLufs < -30, `expected quiet beforeLufs < -30, got ${quietRes.beforeLufs}`);
   assert.ok(quietRes.afterLufs >= -20.5 && quietRes.afterLufs <= -17.5, `quiet afterLufs out of range: ${quietRes.afterLufs}`);
   assert.ok(quietRes.peakDbFS <= -1, `quiet peakDbFS > -1: ${quietRes.peakDbFS}`);
@@ -207,10 +208,77 @@ test('calibratePatchLoudness brings both quiet and loud patches into [-20.5, -17
   const loudRes = calibratePatchLoudness(loudPatch, { sampleRate: 24000 });
   assert.equal(loudRes.mode, 'acoustic');
   assert.equal(loudRes.applied, true);
+  assert.equal(loudRes.converged, true);
   assert.ok(loudRes.beforeLufs > -16, `expected loud beforeLufs > -16, got ${loudRes.beforeLufs}`);
   assert.ok(loudRes.afterLufs >= -20.5 && loudRes.afterLufs <= -17.5, `loud afterLufs out of range: ${loudRes.afterLufs}`);
   assert.ok(loudRes.peakDbFS <= -1, `loud peakDbFS > -1: ${loudRes.peakDbFS}`);
   validatePatch(loudRes.patch);
+});
+
+test('calibratePatchLoudness reports converged=false when clamped at +6/-36 dB and exits safely near -70 LUFS gate', () => {
+  // Clamped upward at +6 dB (too quiet to reach -19 LUFS)
+  const ultraQuiet = {
+    name: 'Ultra Quiet',
+    category: 'keys',
+    params: { 'osc1.on': true, 'osc1.level': 0.004, 'amp.level': 4 },
+    macros: [],
+  };
+  const clampedUp = calibratePatchLoudness(ultraQuiet, { sampleRate: 24000 });
+  assert.equal(clampedUp.patch.params['amp.level'], 6);
+  assert.equal(clampedUp.applied, true);
+  assert.equal(clampedUp.converged, false);
+
+  // Already at +6 dB clamp -> no gain change possible
+  const alreadyAtMax = {
+    name: 'Already Max',
+    category: 'keys',
+    params: { 'osc1.on': true, 'osc1.level': 0.004, 'amp.level': 6 },
+    macros: [],
+  };
+  const noopMax = calibratePatchLoudness(alreadyAtMax, { sampleRate: 24000 });
+  assert.equal(noopMax.gainDeltaDb, 0);
+  assert.equal(noopMax.applied, false);
+  assert.equal(noopMax.converged, false);
+
+  // Clamped downward at -36 dB (too loud to reach -55 LUFS)
+  const ultraLoud = {
+    name: 'Ultra Loud',
+    category: 'keys',
+    params: { 'osc1.on': true, 'osc1.level': 1.0, 'drive.on': true, 'drive.amount': 1.0, 'amp.level': -35 },
+    macros: [],
+  };
+  const clampedDown = calibratePatchLoudness(ultraLoud, { sampleRate: 24000, targetLufs: -55 });
+  assert.equal(clampedDown.patch.params['amp.level'], -36);
+  assert.equal(clampedDown.applied, true);
+  assert.equal(clampedDown.converged, false);
+
+  // Mid-loop -70 LUFS gate crossing: peak attenuation pushes next pass below -70 LUFS (m.lufs === null).
+  // Must restore prior valid measurement & amp.level instead of crushing gain to -36 dB.
+  const subNearGate = {
+    name: 'Sub Gate',
+    category: 'bass',
+    params: {
+      'osc1.on': true, 'osc1.mode': 'classic', 'osc1.shape': 0, 'osc1.level': 1.0, 'osc1.oct': -2,
+      'voice.pitch': -24,
+      'filter.on': true, 'filter.type': 'lp', 'filter.cutoff': 20,
+      'filter2.type': 'lp', 'filter2.cutoff': 20,
+      'aenv.a': 0.8, 'aenv.d': 0.8, 'aenv.s': 0, 'aenv.r': 0.8,
+      'eq.low': 6, 'eq.mid': -6, 'eq.high': -6,
+      'amp.level': 0,
+    },
+    macros: [],
+  };
+  const gateExit = calibratePatchLoudness(subNearGate, {
+    phrase: 'bass',
+    sampleRate: 24000,
+    targetLufs: -19,
+    maxPeakDbFS: -30,
+  });
+  assert.notEqual(gateExit.afterLufs, null);
+  assert.equal(gateExit.patch.params['amp.level'], 0);
+  assert.equal(gateExit.gainDeltaDb, 0);
+  assert.equal(gateExit.applied, false);
+  assert.equal(gateExit.converged, false);
 });
 
 test('inspectTimbreAcoustic checkMacros verifies audibility and safety on Moonlit Suitcase', () => {
