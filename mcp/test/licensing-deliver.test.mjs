@@ -117,3 +117,49 @@ test('notifyOwner is silent without OWNER_EMAIL and never throws', async () => {
   await notifyOwner(makeEnv({ OWNER_EMAIL: 'o@example.com' }), { subject: 's', text: 't' });
   assert.deepEqual(logged, ['notifyOwner failed: MAIL_FAILED: HTTP 500']);
 });
+
+const wrapKeys = (env, fn) => {
+  const inner = env.KEYS;
+  env.KEYS = { idFromName: inner.idFromName, get: (id) => ({ fetch: (input, init) => fn(String(input), () => inner.get(id).fetch(input, init)) }) };
+  return env;
+};
+
+test('/issue 500 rejects KEYSTORE_FAILED and sends no mail', async () => {
+  const env = wrapKeys(makeEnv(), async (url, real) => (url.endsWith('/issue') ? new Response('boom', { status: 500 }) : real()));
+  const calls = stubFetch();
+  await assert.rejects(issueAndDeliver(env, input), /KEYSTORE_FAILED: HTTP 500/);
+  assert.equal(calls.length, 0);
+});
+
+test('/rotate 500 rejects KEYSTORE_FAILED and sends no mail', async () => {
+  const env = wrapKeys(makeEnv(), async (url, real) => (url.endsWith('/rotate') ? new Response('boom', { status: 500 }) : real()));
+  const calls = stubFetch();
+  await assert.rejects(rotateAndDeliver(env, { orderId: 'ord-1', origin: input.origin }), /KEYSTORE_FAILED: HTTP 500/);
+  assert.equal(calls.length, 0);
+});
+
+test('mail failure with throwing /delivery still records pending and resolves failed', async () => {
+  const env = wrapKeys(makeEnv(), async (url, real) => { if (url.endsWith('/delivery')) throw new Error('do down'); return real(); });
+  stubFetch(500);
+  const logged = []; console.error = (m) => logged.push(m);
+  assert.deepEqual(await issueAndDeliver(env, input), { created: true, delivery: 'failed' });
+  assert.equal((await list(env)).pending.length, 1);
+  assert.ok(logged.some((m) => m.startsWith('delivery bookkeeping failed')));
+});
+
+test('mail sent but /delivery fails is not recorded as failed', async () => {
+  const env = wrapKeys(makeEnv(), async (url, real) => (url.endsWith('/delivery') ? new Response('x', { status: 500 }) : real()));
+  stubFetch();
+  const logged = []; console.error = (m) => logged.push(m);
+  assert.deepEqual(await issueAndDeliver(env, input), { created: true, delivery: 'sent' });
+  const l = await list(env);
+  assert.equal(l.pending.length, 0);
+  assert.notEqual(l.keys[0].delivery, 'failed');
+  assert.deepEqual(logged, ['delivery bookkeeping failed: HTTP 500']);
+});
+
+test('html body escapes purchaseUrl', () => {
+  const { html } = buildKeyEmail({ key: 'aur_x', endpoint: 'https://a/mcp', purchaseUrl: 'https://s/?a=<script>alert(1)</script>' });
+  assert.ok(!html.includes('<script>'));
+  assert.ok(html.includes('&lt;script&gt;'));
+});
