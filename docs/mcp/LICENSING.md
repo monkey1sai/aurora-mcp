@@ -45,11 +45,12 @@
 ### Secrets（用 `wrangler secret put`，不得寫進 repo、設定檔或對話）
 
 ```
-node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))" | npx wrangler@4.133.0 secret put ADMIN_TOKEN --config wrangler.mcp.jsonc
+node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
+npx wrangler@4.133.0 secret put ADMIN_TOKEN --config wrangler.mcp.jsonc
 npx wrangler@4.133.0 secret put RESEND_API_KEY --config wrangler.mcp.jsonc
 ```
 
-第一行用 Node 產生 256 位元隨機權杖，直接經管線交給 `wrangler secret put`，不會顯示在終端機。需要登入管理頁時，從密碼管理器取用；不要另存在別處。重新產生就是更換權杖（重跑同一行）。
+第一行用 Node 在你自己的終端機印出一組 256 位元隨機權杖：立刻存進密碼管理器，再清除畫面（`clear` 或 `Clear-Host`）。第二行 `wrangler secret put` 會提示輸入值，從密碼管理器貼上（輸入不回顯）。之後登入管理頁就從密碼管理器取用；不要另存在別處，也不要貼進對話或 repo。更換權杖就是重跑這兩行。
 
 | Secret | 用途 |
 |---|---|
