@@ -4,6 +4,7 @@ import { validateProject, LIMITS } from '../src/creation/project.js';
 import { renderPlan } from '../src/creation/render.js';
 import { extractKey, hashKey } from './licensing/keys.mjs';
 import { handleAdmin } from './licensing/admin.mjs';
+import { handleInboundEmail } from './licensing/inbound.mjs';
 export { KeyStore } from './licensing/key-store.mjs';
 const UUID = /^[a-f0-9-]{36}$/;
 const CHUNK = 65536, TTL = 3600000;
@@ -30,6 +31,8 @@ async function boundedBody(request, maximum) {
   const bytes = new Uint8Array(size); let offset = 0; for (const part of parts) { bytes.set(part, offset); offset += part.length; } return bytes;
 }
 export default {
+  // Portaly-specific parsing arrives later; until then every order mail lands in pending.
+  async email(message, env, ctx) { await handleInboundEmail(message, env, { parse: () => null }); },
   async fetch(request, env) {
     const url = new URL(request.url);
     // Same-origin website requests or non-browser MCP clients. Never accept a foreign web Origin.
