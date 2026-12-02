@@ -99,7 +99,7 @@ const SOURCES = ['osc1', 'osc2', 'fm', 'phys', 'noise'];
 const OSCS = ['osc1', 'osc2'];
 const FM_CARRIERS = { 1: [1], 2: [1], 3: [1, 3], 4: [1], 5: [1, 2, 3], 6: [1, 2, 3], 7: [1, 3, 4], 8: [1, 2, 3, 4] };
 /** Wavetables whose frame position runs dark → bright. */
-const BRIGHT_TABLES = new Set(['analog', 'harmonic', 'glass', 'strings', 'sync', 'pulse']);
+const BRIGHT_TABLES = new Set(['analog', 'harmonic', 'glass', 'strings', 'sync', 'pulse', 'airChoir', 'silkBell', 'modernSaw', 'popBrass']);
 const SAW = 2 / 3;
 const TRI = 1 / 3;
 export const DEFAULT_AMOUNT = 0.6;

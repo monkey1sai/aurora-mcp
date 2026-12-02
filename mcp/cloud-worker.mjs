@@ -39,6 +39,7 @@ export default {
     if (url.pathname === '/mcp') {
       const adapter = {
         renderMode: 'browser-worker: user opens renderUrl, renders and uploads public expiring WAV',
+        timbreInspection: 'static',
         renderLimits: { ...LIMITS, outputBytes: CLOUD_BYTES, dailyRequests:DAILY_REQUESTS, dailyJobs:DAILY_JOBS, dailyAudioBytes:DAILY_AUDIO_BYTES },
         async render(project, options) {
           validateProject(project); const plan = cloudPlan(project, options), id = crypto.randomUUID();

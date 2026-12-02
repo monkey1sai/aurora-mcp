@@ -31,7 +31,7 @@ test('all nine SFX recipes validate and generate finite, non-silent stereo WAV',
   for(const type of C.SFX_TYPES){const p=C.designSfx({type,seconds:0.4}),r=render(p);assert.ok(r.metrics.peakDbFS>-100,type);assert.equal(r.wav.length,r.plan.bytes);Project.parse(p);}
 });
 test('all factory presets, complete songs, tours and Jam styles retain valid editable contracts',()=>{
-  const catalog=C.catalog();assert.equal(catalog.presets.length,100);assert.equal(P.parameterSchema().length,235);
+  const catalog=C.catalog();assert.equal(catalog.presets.length,100);assert.equal(P.parameterSchema().length,237);
   for(const p of catalog.presets)P.validatePatch(P.patchFromPreset(p.name));
   for(const s of catalog.songs){const p=C.loadSong(s.id);Project.parse(p);renderPlan(p);assert.ok(p.tracks.length>1);Project.parse(C.loadSong(s.id,8));}
   for(const t of catalog.tours)for(const mode of ['final','timeline'])Project.parse(C.loadTour(t.id,mode));

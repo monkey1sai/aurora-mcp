@@ -4,6 +4,8 @@ import * as S from './schemas.mjs';
 import * as P from '../src/creation/project.js';
 import * as C from '../src/creation/compose.js';
 import * as L from '../src/creation/library.js';
+import * as TE from '../src/creation/timbre-engine.js';
+import { inspectTimbreStatic } from '../src/creation/timbre-analysis.js';
 import { renderPlan } from '../src/creation/render.js';
 const obj = fields => z.object(fields).strict();
 const reply = (status, data) => ({ content: [{ type: 'text', text: JSON.stringify({ status, data }) }], structuredContent: { status, data } });
@@ -19,6 +21,7 @@ export function createServer(adapters = {}) {
   });
   const capabilities = () => ({ version: P.VERSION, protocol: ['2026-07-28', '2025-11-25', '2025-06-18'], axes: P.AXES, limits: P.LIMITS,
     render: adapters.renderMode || 'unavailable', renderLimits: adapters.renderLimits || P.LIMITS, browserControl: !!adapters.browserCommand,
+    timbreInspection: adapters.timbreInspection || 'static',
     output: ['stereo PCM WAV 16/24-bit', 'versioned project JSON', 'synth preset JSON', 'metrics JSON'],
     usage: 'Standard MCP clients only. Public tools hold no user library or private browser state; manage_library returns a client-owned library value. Client-owned project snapshots support undo/redo. Project JSON preserves automation and seed.' });
   const morphB = a => {
@@ -28,7 +31,7 @@ export function createServer(adapters = {}) {
   };
   register('get_capabilities', 'Inspect actual rendering mode, limits and five creative axes before using tools.', obj({}), capabilities);
   register('get_catalog', 'List all factory presets, categories, demo songs, tours, moods, phrases, Jam styles and SFX recipes; details add preset tags, phrase metadata, mood examples, chords, scale notes and Jam style defaults.', obj({}), () => ({ ...C.catalog(), details: L.catalogDetails() }));
-  register('get_parameter_schema', 'Get all 235 native-unit parameter definitions, ranges, enums, globals and modulation destinations.', obj({}), () => ({ parameters: P.parameterSchema() }));
+  register('get_parameter_schema', `Get all ${P.parameterSchema().length} native-unit parameter definitions, ranges, enums, globals and modulation destinations.`, obj({}), () => ({ parameters: P.parameterSchema() }));
   register('get_preset', 'Get an editable factory synth patch with macro definitions, or a user preset from a client-owned library.', obj({ name: z.string(), library: S.Library.optional() }), a => ({ patch: a.library ? L.userPatch(a.library, a.name) : P.patchFromPreset(a.name) }));
   register('create_project', 'Create a versioned music/sound/SFX project from five creative axes and optional custom patch. Then compose_music or set_track to add notes.', S.Create, a => wrapProject(P.createProject(a)));
   register('compose_music', 'Develop the explicit motif through repetition, transposition, inversion, augmentation or fragmentation; quantise pitches to the selected scale and apply tension and expressive velocity.', S.ProjectInput, a => wrapProject(C.compose(a.project)));
@@ -68,15 +71,41 @@ export function createServer(adapters = {}) {
   register('import_preset', 'Validate website preset JSON (one preset, an array, or {presets}) with the website importer: unknown params dropped, values clamped, macros normalised. Optionally load the first preset into a project track.', obj({ data: S.PresetFile, project: S.Project.optional(), index: S.Index }), a => { const r = L.importPresets(a.data); return { ...r, ...(a.project ? { project: P.setTrack(a.project, a.index, { patch: r.presets[0].patch }) } : {}) }; });
   register('export_preset', 'Export a track patch as website preset JSON (format aurora-preset v1, non-default params, four macros, tags, description, demo phrase) for the website Import button.', obj({ project: S.Project, index: S.Index, tags: z.array(z.string().max(40)).max(12).optional(), description: z.string().max(300).optional(), demo: z.string().max(40).nullable().optional() }), a => ({ preset: L.exportPreset(P.track(a.project, a.index).patch, a) }));
   register('manage_library', 'Client-owned user preset library and favourites (website My presets / ★): list, save a patch or preset JSON (auto-renames duplicates unless overwrite), delete, toggle_favourite. Returns the new library; the server stores nothing.', obj({ library: S.Library.optional(), action: z.enum(['list', 'save', 'delete', 'toggle_favourite']), patch: S.Patch.optional(), preset: S.PresetFile.optional(), name: z.string().max(100).optional(), key: z.string().max(120).optional(), overwrite: z.boolean().optional() }), a => L.manageLibrary(a));
-  register('get_parameter_help', 'Editor tooltips: labels, group, unit, range, default, bilingual explanation and formatted value per parameter; filter by ids or group, optionally formatted against a track patch.', obj({ ids: z.array(z.string().max(40)).min(1).max(235).optional(), group: z.string().max(20).optional(), project: S.Project.optional(), index: S.Index }), a => L.parameterHelp({ ids: a.ids, group: a.group, values: a.project ? { ...P.track(a.project, a.index).patch.params, ...a.project.globals } : {} }));
+  register('get_parameter_help', 'Editor tooltips: labels, group, unit, range, default, bilingual explanation and formatted value per parameter; filter by ids or group, optionally formatted against a track patch.', obj({ ids: z.array(z.string().max(40)).min(1).max(P.parameterSchema().length).optional(), group: z.string().max(20).optional(), project: S.Project.optional(), index: S.Index }), a => L.parameterHelp({ ids: a.ids, group: a.group, values: a.project ? { ...P.track(a.project, a.index).patch.params, ...a.project.globals } : {} }));
   register('compare_patches', 'A/B compare two patches (factory preset names, user patches or project tracks): every changed parameter with formatted values, the website ranked change summary and macro differences.', obj({ a: z.union([z.string().max(100), S.Patch]), b: z.union([z.string().max(100), S.Patch]) }), a => L.comparePatches(typeof a.a === 'string' ? P.patchFromPreset(a.a) : a.a, typeof a.b === 'string' ? P.patchFromPreset(a.b) : a.b));
   register('get_song_info', 'Demo-song structure from the website songs view: sections with beats and seconds, parts with presets, roles, gain and pan, key and scale.', obj({ id: z.string().max(60) }), a => L.songInfo(a.id));
   register('get_tour_info', 'Sound-tour lesson text: every step with beat, seconds, bilingual caption, focused control and the parameter/macro changes it makes.', obj({ id: z.string().max(60) }), a => L.tourInfo(a.id));
+  register('design_timbre', 'Design a 3-layer pop-ready timbre from 28 curated archetypes, 13 styles, and 7 qualitative sliders (warmth, air, punch, width, vintage, motion, space) with calibrated macros; writes onto an existing track or creates a playable audition project.', S.DesignTimbre, a => TE.designTimbre(a));
+  register('layer_timbre', 'Add a semantic synth layer (air_shimmer, sub_anchor, attack_transient, velvet_pad, fm_bell_top, vocal_breath, analog_body, octave_sparkle) into an unused engine slot with automatic loudness compensation.', S.LayerTimbre, a => TE.layerTimbre(a));
+  register('polish_timbre', 'Apply mix-engineer finishing (pop_gloss, warm_analog, intimate_ballad, club_punch, ethereal_wide): HPF cleanup, eq.bassmono phase lock, 2.5-5 kHz harshness trim, eq.air sheen, compression and loudness calibration.', S.PolishTimbre, (a, ctx) => TE.polishTimbre(a, adapters.calibrateTimbre ? (patch, opts) => adapters.calibrateTimbre(patch, opts, ctx) : undefined));
+  register('inspect_timbre', 'Inspect a track or patch for timbre quality, mix hazards, spectral bands, LUFS/true peak and macro safety (acoustic rendering on Node, pure static structural audit on Cloudflare Worker).', S.InspectTimbre, async (a, ctx) => {
+    const hasProject = a.project !== undefined, hasPatch = a.patch !== undefined;
+    if (hasProject === hasPatch) P.fail('INVALID_ARGUMENT', 'Provide exactly one of project or patch');
+    let targetPatch, events = null, globals = null, trackGain = 0, inferredRole;
+    if (hasProject) {
+      P.validateProject(a.project);
+      const tr = P.track(a.project, a.index);
+      targetPatch = tr.patch;
+      events = tr.events;
+      globals = a.project.globals;
+      trackGain = tr.gain;
+      inferredRole = targetPatch.category || tr.role;
+    } else {
+      targetPatch = a.patch;
+      inferredRole = targetPatch.category;
+    }
+    const role = a.role || inferredRole;
+    if (adapters.inspectTimbre) {
+      return adapters.inspectTimbre(targetPatch, { role, phrase: a.phrase, sampleRate: a.sampleRate, events, globals, trackGain, useTrackEvents: a.useTrackEvents, checkMacros: a.checkMacros, seed: a.seed }, ctx);
+    }
+    return inspectTimbreStatic(targetPatch, { role });
+  });
   if (adapters.browserCommand) register('browser_command', 'Operate an explicitly enabled browser studio room: apply_project, play_project or stop. Reports queued/applied states separately; audio playback needs a user gesture.', obj({ room: z.string().max(100), requestId: z.string().min(1).max(100), action: z.enum(['apply_project', 'play_project', 'stop']), project: S.Project.optional() }), a => adapters.browserCommand(a), false);
   for (const [name, uri, data] of [['creative-axes', 'aurora://axes', P.AXES], ['catalog', 'aurora://catalog', C.catalog()], ['parameters', 'aurora://parameters', P.parameterSchema()], ['capabilities', 'aurora://capabilities', capabilities()]]) {
     server.registerResource(name, uri, { mimeType: 'application/json', description: name }, async u => ({ contents: [{ uri: u.href, mimeType: 'application/json', text: JSON.stringify(data) }] }));
   }
   if (adapters.readArtifact) adapters.registerResources?.(server);
   server.registerPrompt('scene_sound', { description: 'Translate a scene into five creative axes, then create, revise and export music or sound effects.', argsSchema: obj({ scene: z.string().min(1).max(500), duration: z.string().optional() }) }, async a => ({ messages: [{ role: 'user', content: { type: 'text', text: 'Create a reusable sound for: ' + a.scene + '. Desired duration: ' + (a.duration || 'choose a bounded duration') + '. Inspect capabilities and catalog. Specify motive/development, rhythm/tension, harmony/pitch (atonal where appropriate), dynamics/expression, timbre/space. Use compose_music, generate_jam or design_sound_effect, then edit native parameters and automation. Validate and render. Report real artifact state, metrics and tail warnings. Retain project JSON and explain any user gesture needed.' } }] }));
+  server.registerPrompt('pop_timbre', { description: 'Design, layer, inspect and mix-polish a pop-ready synth timbre.', argsSchema: obj({ description: z.string().min(1).max(500), style: z.enum(TE.TIMBRE_STYLE_IDS).optional(), role: z.enum(TE.TIMBRE_ROLES).optional() }) }, async a => ({ messages: [{ role: 'user', content: { type: 'text', text: 'Design a pop-ready synth timbre for: ' + a.description + (a.style ? '. Target style: ' + a.style : '') + (a.role ? '. Target role: ' + a.role : '') + '. First call get_capabilities (check timbreInspection acoustic vs static) and get_catalog (inspect timbreArchetypes, timbreStyles, timbreLayers, polishTargets). Call design_timbre to create the 3-layer base timbre, optionally add depth with layer_timbre, audit with inspect_timbre (paying attention to LUFS, true peak, harshness, air sheen and macroSafety), refine with polish_timbre / apply_mood / set_parameters, and finish with validate_project and render_audio.' } }] }));
   return server;
 }

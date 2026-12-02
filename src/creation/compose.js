@@ -14,6 +14,7 @@ import { PATCH_IDS, STRUCTURAL, blendValues, structuralChange, sanitizeValue, di
 import { songDuration } from '../demo/resolve.js';
 import { CATEGORIES } from '../presets/index.js';
 import { AXES, copy, bounded, choice, fail, validateProject, createProject, edited, track, axesWithDefaults, patchFromPreset, presetCatalog } from './project.js';
+import { timbreCatalog } from './timbre-engine.js';
 
 export function compose(project) {
   return edited(project, p => {
@@ -299,6 +300,6 @@ export function applyPhrase(project, phrase = 'auto', index = 0, { macroRides = 
   });
 }
 export function catalog() {
-  return { axes: AXES, ...presetCatalog(), styles: STYLE_IDS, scales: Object.keys(SCALES), moods: MOODS.map(m => ({ id: m.id, zh: m.zh, en: m.en })),
+  return { axes: AXES, ...presetCatalog(), ...timbreCatalog(), styles: STYLE_IDS, scales: Object.keys(SCALES), moods: MOODS.map(m => ({ id: m.id, zh: m.zh, en: m.en })),
     songs: SONGS.map(s => ({ id: s.id, title: s.title, bpm: s.bpm, seconds: s.lengthBeats * 60 / s.bpm })), tours: TOURS.map(t => ({ id: t.id, title: t.title })), phrases: Object.keys(PHRASES), sfx: SFX_TYPES };
 }

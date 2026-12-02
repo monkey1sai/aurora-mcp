@@ -22,7 +22,7 @@ export function artifactBudgetFromEnv(env = process.env) {
   return bytes;
 }
 export function nodeAdapter({ baseUrl = '', timeoutMs = 60000, concurrency = 1, roomManager, maxBytes = 100000000 } = {}) {
-  const artifacts = new Map(), active = new Set(); let diskBytes = 0, rendering = 0, closed = false;
+  const artifacts = new Map(), active = new Set(); let diskBytes = 0, rendering = 0, timbreBusy = 0, closed = false;
   const purge = async () => {
     for (const [id, a] of artifacts) if (a.expiresAt < Date.now()) artifacts.delete(id);
     diskBytes = 0;
@@ -35,31 +35,57 @@ export function nodeAdapter({ baseUrl = '', timeoutMs = 60000, concurrency = 1, 
   };
   const cleanupTimer = setInterval(() => { purge().catch(()=>{}); }, 60000); cleanupTimer.unref();
   const resolve = async id => { await purge(); const a = artifacts.get(id); if (!a) fail('ARTIFACT_NOT_FOUND', 'Artifact is missing, expired or belongs to another process'); return a; };
+  const runWorkerTask = async (workerData, ctx = {}, taskTimeoutMs = timeoutMs, taskLabel = 'Render') => {
+    if (closed) fail('SHUTTING_DOWN', 'Renderer closed');
+    const signal = ctx?.signal;
+    if (signal?.aborted) fail('CANCELLED', `${taskLabel} cancelled`);
+    const w = new Worker(new URL('./render-worker.mjs', import.meta.url), { workerData, resourceLimits: { maxOldGenerationSizeMb: 256 } });
+    active.add(w);
+    try {
+      return await new Promise((res, rej) => {
+        let settled = false;
+        const finish = (error, value) => { if (settled) return; settled = true; clearTimeout(timer); signal?.removeEventListener('abort', abort); error ? rej(error) : res(value); };
+        const abort = () => { w.terminate(); finish(Object.assign(new Error(`${taskLabel} cancelled`), { code: 'CANCELLED' })); };
+        const timer = setTimeout(() => { w.terminate(); finish(Object.assign(new Error(`${taskLabel} exceeded wall-clock budget`), { code: 'RENDER_TIMEOUT' })); }, taskTimeoutMs);
+        signal?.addEventListener('abort', abort, { once: true });
+        w.once('message', value => value.error ? finish(Object.assign(new Error(value.error.message), { code: value.error.code })) : finish(null, value));
+        w.once('error', error => finish(error));
+        w.once('exit', code => { if (!settled) finish(Object.assign(new Error(`${taskLabel} worker exited: ` + code), { code: 'RENDER_FAILED' })); });
+      });
+    } finally { await w.terminate(); active.delete(w); }
+  };
+  const timbreTimeoutMs = Math.min(timeoutMs, 60000);
+  const runTimbreWorker = async (workerData, ctx, taskLabel) => {
+    if (closed) fail('SHUTTING_DOWN', 'Renderer closed');
+    if (rendering + timbreBusy >= concurrency) fail('RENDER_BUSY', 'Renderer concurrency limit reached; retry after the current job');
+    timbreBusy++;
+    try {
+      const { result } = await runWorkerTask(workerData, ctx, timbreTimeoutMs, taskLabel);
+      return result;
+    } finally {
+      timbreBusy--;
+    }
+  };
   const adapters = {
     renderMode: 'node-worker',
+    timbreInspection: 'acoustic',
+    async inspectTimbre(patch, options = {}, ctx = {}) {
+      return runTimbreWorker({ mode: 'inspect', patch, options }, ctx, 'Timbre inspection');
+    },
+    async calibrateTimbre(patch, options = {}, ctx = {}) {
+      return runTimbreWorker({ mode: 'calibrate', patch, options }, ctx, 'Timbre calibration');
+    },
     async render(project, options, ctx = {}) {
       validateProject(project); const plan = renderPlan(project, options); await purge();
       if (closed) fail('SHUTTING_DOWN', 'Renderer closed');
-      if (rendering >= concurrency) fail('RENDER_BUSY', 'Renderer concurrency limit reached; retry after the current job');
+      if (rendering + timbreBusy >= concurrency) fail('RENDER_BUSY', 'Renderer concurrency limit reached; retry after the current job');
       const projectBytes = Buffer.byteLength(JSON.stringify({ project, options }));
       if (diskBytes + plan.bytes + projectBytes + 10000 > maxBytes) fail('STORAGE_LIMIT', 'Artifact budget reached (' + Math.round(maxBytes / 1e6) + ' MB per hour); wait for one-hour expiration or raise AURORA_ARTIFACT_BUDGET_BYTES');
       const signal = ctx.signal;
       if (signal?.aborted) fail('CANCELLED', 'Render cancelled');
       rendering++;
       try {
-      const w = new Worker(new URL('./render-worker.mjs', import.meta.url), { workerData: { project, options }, resourceLimits: { maxOldGenerationSizeMb: 256 } }); active.add(w);
-      let result;
-      try {
-        result = await new Promise((res, rej) => {
-          let settled = false;
-          const finish = (error, value) => { if (settled) return; settled = true; clearTimeout(timer); signal?.removeEventListener('abort', abort); error ? rej(error) : res(value); };
-          const abort = () => { w.terminate(); finish(Object.assign(new Error('Render cancelled'), { code: 'CANCELLED' })); };
-          const timer = setTimeout(() => { w.terminate(); finish(Object.assign(new Error('Render exceeded wall-clock budget'), { code: 'RENDER_TIMEOUT' })); }, timeoutMs);
-          signal?.addEventListener('abort', abort, { once: true });
-          w.once('message', value => value.error ? finish(Object.assign(new Error(value.error.message), { code: value.error.code })) : finish(null, value));
-          w.once('error', error => finish(error)); w.once('exit', code => { if (!settled) finish(Object.assign(new Error('Render worker exited: ' + code), { code: 'RENDER_FAILED' })); });
-        });
-      } finally { await w.terminate(); active.delete(w); }
+      const result = await runWorkerTask({ mode: 'render', project, options }, ctx, timeoutMs, 'Render');
       const id = randomUUID(), bytes = Buffer.from(result.wav), hash = createHash('sha256').update(bytes).digest('hex');
       await fs.mkdir(OUT, { recursive: true });
       const wavPath = path.join(OUT, id + '.wav'), projectPath = path.join(OUT, id + '.json');

@@ -31,6 +31,7 @@ export class FxChain {
     this.iDriveOn = idx('drive.on'); this.iChorusOn = idx('chorus.on'); this.iPhaserOn = idx('phaser.on');
     this.iDelayOn = idx('delay.on'); this.iReverbOn = idx('reverb.on');
     this.iEqLow = idx('eq.low'); this.iEqMid = idx('eq.mid'); this.iEqHigh = idx('eq.high');
+    this.iEqAir = idx('eq.air'); this.iEqBassMono = idx('eq.bassmono');
     this.iComp = idx('comp.amount');
     this.inQuiet = 0; // samples since the chain input was last above −120 dBFS
     this.quietLimit = Math.round(0.5 * sampleRate);
@@ -51,7 +52,8 @@ export class FxChain {
     // not even called, so its possibly-unoptimised early-return path can't box parameter reads.
     const dOn = eff[this.iDriveOn] >= 0.5, cOn = eff[this.iChorusOn] >= 0.5, pOn = eff[this.iPhaserOn] >= 0.5;
     const yOn = eff[this.iDelayOn] >= 0.5, rOn = eff[this.iReverbOn] >= 0.5;
-    const eOn = eff[this.iEqLow] !== 0 || eff[this.iEqMid] !== 0 || eff[this.iEqHigh] !== 0;
+    const eOn = eff[this.iEqLow] !== 0 || eff[this.iEqMid] !== 0 || eff[this.iEqHigh] !== 0
+      || eff[this.iEqAir] > 0 || eff[this.iEqBassMono] > 0;
     const kOn = eff[this.iComp] > 0;
     const drive = this.drive, chorus = this.chorus, phaser = this.phaser, delay = this.delay;
     const reverb = this.reverb, eq = this.eq, comp = this.comp;

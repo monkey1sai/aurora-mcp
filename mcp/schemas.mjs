@@ -1,6 +1,13 @@
 import { z } from 'zod';
 import { PARAMS, SCALES } from '../src/dsp/params.js';
 import { AXES } from '../src/creation/project.js';
+import {
+  TIMBRE_ARCHETYPE_IDS,
+  TIMBRE_STYLE_IDS,
+  TIMBRE_ROLES,
+  TIMBRE_LAYER_IDS,
+  POLISH_TARGET_IDS,
+} from '../src/creation/timbre-engine.js';
 const n = (min, max) => z.number().min(min).max(max);
 const i = (min, max) => n(min, max).int();
 const param = p => p.type === 'bool' ? z.boolean() : p.type === 'enum' ? z.enum(p.options) : p.type === 'int' ? i(p.min, p.max) : n(p.min, p.max);
@@ -37,4 +44,51 @@ export const Index = i(0, 7).default(0);
 export const Library = z.object({ presets: z.array(z.record(z.string(), z.unknown())).max(500).default([]), favourites: z.array(z.string().max(120)).max(600).default([]) }).strict();
 export const PresetFile = z.union([z.record(z.string(), z.unknown()), z.array(z.record(z.string(), z.unknown())).max(500)]);
 export const Output = z.object({ status: z.string(), data: z.record(z.string(), z.unknown()) }).strict();
+export const DesignTimbre = z.object({
+  archetype: z.enum(TIMBRE_ARCHETYPE_IDS).optional(),
+  role: z.enum(TIMBRE_ROLES).optional(),
+  style: z.enum(TIMBRE_STYLE_IDS).optional(),
+  warmth: n(0, 1).optional(),
+  air: n(0, 1).optional(),
+  punch: n(0, 1).optional(),
+  width: n(0, 1).optional(),
+  vintage: n(0, 1).optional(),
+  motion: n(0, 1).optional(),
+  space: n(0, 1).optional(),
+  seed: i(1, 4294967295).optional(),
+  title: z.string().min(1).max(100).optional(),
+  project: Project.optional(),
+  index: Index,
+  expectedRevision: z.number().int().optional(),
+}).strict();
+export const LayerTimbre = z.object({
+  project: Project.optional(),
+  index: Index,
+  patch: Patch.optional(),
+  expectedRevision: z.number().int().optional(),
+  layer: z.enum(TIMBRE_LAYER_IDS),
+  amount: n(0, 1).default(0.5),
+  overwrite: z.boolean().default(false),
+}).strict();
+export const PolishTimbre = z.object({
+  project: Project.optional(),
+  index: Index,
+  patch: Patch.optional(),
+  expectedRevision: z.number().int().optional(),
+  role: z.enum(TIMBRE_ROLES).optional(),
+  target: z.enum(POLISH_TARGET_IDS).default('pop_gloss'),
+  amount: n(0, 1).default(0.7),
+  calibrate: z.boolean().default(true),
+}).strict();
+export const InspectTimbre = z.object({
+  project: Project.optional(),
+  index: Index,
+  patch: Patch.optional(),
+  role: z.enum(TIMBRE_ROLES).optional(),
+  phrase: z.string().min(1).max(40).default('auto'),
+  useTrackEvents: z.boolean().default(false),
+  checkMacros: z.boolean().default(true),
+  sampleRate: z.union([z.literal(16000), z.literal(24000), z.literal(44100), z.literal(48000)]).default(24000),
+  seed: i(1, 4294967295).default(42),
+}).strict();
 export const axisDescriptions = AXES;
