@@ -1,11 +1,12 @@
 // 3-band EQ + mastering polish: RBJ low shelf (120 Hz), peaking band at eq.midfreq (Q 0.9),
 // high shelf (8 kHz), eq.air (4.5 kHz soft harmonic sheen + 12 kHz high shelf), and eq.bassmono
-// (140 Hz LR4 Mid/Side crossover). Gains/amounts are smoothed per chunk; inactive sections are
+// (140 Hz negative low-shelf on Side). Gains/amounts are smoothed per chunk; inactive sections are
 // skipped entirely, so EQ costs ~nothing when flat and is bit-identical when air=0 and bassmono=0.
 import { idx } from '../params.js';
-import { rbjLowShelf, rbjPeak, rbjHighShelf, rbjLowpass, rbjHighpass } from './common.js';
+import { rbjLowShelf, rbjPeak, rbjHighShelf } from './common.js';
 
 const F_LOW = 120, F_HIGH = 8000, F_AIR_HP = 4500, F_AIR_SHELF = 12000, F_BASSMONO = 140, Q_MID = 0.9;
+const BM_SHELF_SLOPE = 0.75;
 const EPS_DB = 0.005, EPS_AMT = 1e-4;
 
 export class EQ {
@@ -34,14 +35,14 @@ export class EQ {
     this.airZ = new Float64Array(6); // [lpL, lpR, s1L, s2L, s1R, s2R]
     rbjHighShelf(this.airCoef, 0, this.fAir, 0, sampleRate);
 
-    // eq.bassmono state (140 Hz LR4 Mid/Side crossover: 2x Butterworth LP + 2x Butterworth HP)
+    // eq.bassmono state (140 Hz negative low-shelf on Side: unity 0 dB / 0° at 0, S=0.75 keeps Re(H) > 0)
     this.bm = 0.5; this.bm = 0;
     this.bmOn = 0;
-    const fBm = Math.min(F_BASSMONO, 0.25 * sampleRate);
-    this.bmCoef = new Float64Array(10); // [lp: b0..a2, hp: b0..a2]
-    rbjLowpass(this.bmCoef, 0, fBm, Math.SQRT1_2, sampleRate);
-    rbjHighpass(this.bmCoef, 5, fBm, Math.SQRT1_2, sampleRate);
-    this.bmZ = new Float64Array(8); // [ls1, ls2, ls3, ls4, hs1, hs2, hs3, hs4]
+    this.fBm = Math.min(F_BASSMONO, 0.25 * sampleRate);
+    this.bmCoef = new Float64Array(5);
+    this.bmPrev = new Float64Array(5);
+    this.bmZ = new Float64Array(2); // [s1, s2]
+    rbjLowShelf(this.bmCoef, 0, this.fBm, 0, sampleRate, BM_SHELF_SLOPE);
 
     this.busy = false; // any band or polish stage still non-flat (smoothing toward 0 included)
     this.fHigh = Math.min(F_HIGH, 0.42 * sampleRate);
@@ -80,13 +81,14 @@ export class EQ {
       this.air = tA; this.bm = tB;
       for (let b = 0; b < 3; b++) this.design(b, this.coef, b * 5);
       rbjHighShelf(this.airCoef, 0, this.fAir, 4.5 * this.air, this.sr);
+      rbjLowShelf(this.bmCoef, 0, this.fBm, -24 * this.bm, this.sr, BM_SHELF_SLOPE);
       this.inited = true;
     }
     if (g[0] === 0 && g[1] === 0 && g[2] === 0 && this.air === 0 && this.bm === 0
         && tL === 0 && tM === 0 && tH === 0 && tA <= 0 && tB <= 0) {
       this.on.fill(0);
-      if (this.airOn) { this.airOn = 0; this.airZ.fill(0); }
-      if (this.bmOn) { this.bmOn = 0; this.bmZ.fill(0); }
+      if (this.airOn) { this.airOn = 0; this.airZ.fill(0); rbjHighShelf(this.airCoef, 0, this.fAir, 0, this.sr); }
+      if (this.bmOn) { this.bmOn = 0; this.bmZ.fill(0); rbjLowShelf(this.bmCoef, 0, this.fBm, 0, this.sr, BM_SHELF_SLOPE); }
       this.busy = false;
       return;
     }
@@ -207,10 +209,10 @@ export class EQ {
     } else if (this.airOn) {
       this.airOn = 0;
       this.airZ.fill(0);
-      this.airCoef[0] = 1; this.airCoef[1] = 0; this.airCoef[2] = 0; this.airCoef[3] = 0; this.airCoef[4] = 0;
+      rbjHighShelf(this.airCoef, 0, this.fAir, 0, this.sr);
     }
 
-    // ── eq.bassmono: 140 Hz LR4 Mid/Side crossover ──
+    // ── eq.bassmono: 140 Hz negative low-shelf on Side ──
     const oldBm = this.bm;
     let newBm = oldBm + (tB - oldBm) * k;
     if (Math.abs(tB - newBm) < EPS_AMT) newBm = tB;
@@ -222,39 +224,29 @@ export class EQ {
         this.bmOn = 1;
         bmZ.fill(0);
       }
-      const c = this.bmCoef;
-      const lb0 = c[0], lb1 = c[1], lb2 = c[2], la1 = c[3], la2 = c[4];
-      const hb0 = c[5], hb1 = c[6], hb2 = c[7], ha1 = c[8], ha2 = c[9];
-      let ls1 = bmZ[0], ls2 = bmZ[1], ls3 = bmZ[2], ls4 = bmZ[3];
-      let hs1 = bmZ[4], hs2 = bmZ[5], hs3 = bmZ[6], hs4 = bmZ[7];
-      let bm = oldBm;
-      const dBm = (newBm - oldBm) * inv;
+      const bmCoef = this.bmCoef, bmPrev = this.bmPrev;
+      for (let c = 0; c < 5; c++) bmPrev[c] = bmCoef[c];
+      if (newBm !== oldBm) rbjLowShelf(bmCoef, 0, this.fBm, -24 * newBm, this.sr, BM_SHELF_SLOPE);
+      let b0 = bmPrev[0], b1 = bmPrev[1], b2 = bmPrev[2], a1 = bmPrev[3], a2 = bmPrev[4];
+      const db0 = (bmCoef[0] - b0) * inv, db1 = (bmCoef[1] - b1) * inv, db2 = (bmCoef[2] - b2) * inv;
+      const da1 = (bmCoef[3] - a1) * inv, da2 = (bmCoef[4] - a2) * inv;
+      let s1 = bmZ[0], s2 = bmZ[1];
       for (let i = off, end = off + n; i < end; i++) {
-        bm += dBm;
+        b0 += db0; b1 += db1; b2 += db2; a1 += da1; a2 += da2;
         const xl = L[i], xr = R[i];
         const mid = 0.5 * (xl + xr);
         const side = 0.5 * (xl - xr);
-        const l1 = lb0 * side + ls1;
-        ls1 = lb1 * side - la1 * l1 + ls2;
-        ls2 = lb2 * side - la2 * l1;
-        const sideLow = lb0 * l1 + ls3;
-        ls3 = lb1 * l1 - la1 * sideLow + ls4;
-        ls4 = lb2 * l1 - la2 * sideLow;
-        const h1 = hb0 * side + hs1;
-        hs1 = hb1 * side - ha1 * h1 + hs2;
-        hs2 = hb2 * side - ha2 * h1;
-        const sideHigh = hb0 * h1 + hs3;
-        hs3 = hb1 * h1 - ha1 * sideHigh + hs4;
-        hs4 = hb2 * h1 - ha2 * sideHigh;
-        const sideOut = (1 - bm) * sideLow + sideHigh;
+        const sideOut = b0 * side + s1;
+        s1 = b1 * side - a1 * sideOut + s2;
+        s2 = b2 * side - a2 * sideOut;
         L[i] = mid + sideOut;
         R[i] = mid - sideOut;
       }
-      bmZ[0] = ls1; bmZ[1] = ls2; bmZ[2] = ls3; bmZ[3] = ls4;
-      bmZ[4] = hs1; bmZ[5] = hs2; bmZ[6] = hs3; bmZ[7] = hs4;
+      bmZ[0] = s1; bmZ[1] = s2;
     } else if (this.bmOn) {
       this.bmOn = 0;
       this.bmZ.fill(0);
+      rbjLowShelf(this.bmCoef, 0, this.fBm, 0, this.sr, BM_SHELF_SLOPE);
     }
   }
 }

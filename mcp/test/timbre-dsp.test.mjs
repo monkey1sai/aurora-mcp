@@ -453,3 +453,100 @@ test('eq.bassmono=1.0 attenuates 80 Hz Side energy by >= 12 dB while preserving 
   assert.ok(lowDb <= -12, `expected 80 Hz Side attenuation >= 12 dB (<= -12 dB), got ${lowDb.toFixed(2)} dB`);
   assert.ok(Math.abs(highDb) <= 1.0, `expected 4 kHz Side preserved within <= 1.0 dB, got ${highDb.toFixed(2)} dB`);
 });
+
+test('eq.bassmono preserves L/R panning on hard-left 140 Hz signal without channel inversion', () => {
+  const sr = 48000;
+  const n = sr;
+  for (const bm of [0.01, 0.5, 1.0]) {
+    const fx = new FxChain(sr);
+    const eff = toValueArray(resolveParams({ 'eq.bassmono': bm }));
+    const L = new Float32Array(n);
+    const R = new Float32Array(n);
+    for (let i = 0; i < n; i++) L[i] = Math.sin((2 * Math.PI * 140 * i) / sr);
+    for (let pos = 0; pos < n; pos += 128) {
+      const m = Math.min(128, n - pos);
+      fx.process(L.subarray(pos, pos + m), R.subarray(pos, pos + m), m, eff, 120);
+    }
+    let eL = 0, eR = 0;
+    for (let i = sr >> 1; i < n; i++) {
+      assert.ok(Number.isFinite(L[i]) && Number.isFinite(R[i]));
+      eL += L[i] * L[i];
+      eR += R[i] * R[i];
+    }
+    const rmsL = Math.sqrt(eL / (n - (sr >> 1)));
+    const rmsR = Math.sqrt(eR / (n - (sr >> 1)));
+    assert.ok(rmsL >= rmsR, `bm=${bm}: expected rmsL (${rmsL.toFixed(4)}) >= rmsR (${rmsR.toFixed(4)})`);
+  }
+});
+
+test('eq.air and eq.bassmono toggle 0 -> 0.8 -> 0 cleanly without clicks at 16 kHz and 48 kHz', () => {
+  for (const sr of [16000, 48000]) {
+    const seg = Math.round(0.35 * sr); // 0.35s per phase -> > 11 time constants (settles cleanly to 0)
+    const n = seg * 3;
+    for (const id of ['eq.air', 'eq.bassmono']) {
+      const eq = new EQ(sr);
+      const effOff = toValueArray(resolveParams({ [id]: 0 }));
+      const effOn = toValueArray(resolveParams({ [id]: 0.8 }));
+      const L = new Float32Array(n);
+      const R = new Float32Array(n);
+      // Mix of 140 Hz (hard left) and 5 kHz (stereo) to stress both bassmono and air
+      const wLo = (2 * Math.PI * 140) / sr;
+      const wHi = (2 * Math.PI * 5000) / sr;
+      let naturalMaxStep = 0;
+      for (let i = 0; i < n; i++) {
+        L[i] = 0.4 * Math.sin(wLo * i) + 0.2 * Math.sin(wHi * i);
+        R[i] = 0.2 * Math.cos(wHi * i);
+        if (i > 0) {
+          naturalMaxStep = Math.max(naturalMaxStep, Math.abs(L[i] - L[i - 1]), Math.abs(R[i] - R[i - 1]));
+        }
+      }
+      for (let pos = 0; pos < n; pos += 32) {
+        const m = Math.min(32, n - pos);
+        const eff = pos >= seg && pos < 2 * seg ? effOn : effOff;
+        eq.process(L, R, pos, m, eff);
+      }
+      let maxDiff = 0;
+      for (let i = 1; i < n; i++) {
+        assert.ok(Number.isFinite(L[i]) && Number.isFinite(R[i]), `${id} @${sr} non-finite`);
+        const dL = Math.abs(L[i] - L[i - 1]);
+        const dR = Math.abs(R[i] - R[i - 1]);
+        if (dL > maxDiff) maxDiff = dL;
+        if (dR > maxDiff) maxDiff = dR;
+      }
+      assert.ok(
+        maxDiff <= 2.5 * naturalMaxStep,
+        `${id} @${sr}: click detected (maxDiff=${maxDiff.toFixed(4)} vs naturalMaxStep=${naturalMaxStep.toFixed(4)})`,
+      );
+      assert.equal(eq.busy, false, `${id} @${sr}: expected eq.busy to settle to false after returning to 0`);
+    }
+  }
+});
+
+test('immediate non-zero eq.air and eq.bassmono after eq.reset() initializes cleanly without click or NaN', () => {
+  const sr = 48000;
+  const eq = new EQ(sr);
+  const effA = toValueArray(resolveParams({ 'eq.air': 0.5, 'eq.bassmono': 0.5 }));
+  const L = new Float32Array(256);
+  const R = new Float32Array(256);
+  for (let i = 0; i < 256; i++) {
+    L[i] = 0.4 * Math.sin((2 * Math.PI * 140 * i) / sr);
+    R[i] = -0.2 * Math.sin((2 * Math.PI * 140 * i) / sr);
+  }
+  for (let pos = 0; pos < 256; pos += 32) eq.process(L, R, pos, 32, effA);
+
+  eq.reset();
+  const effB = toValueArray(resolveParams({ 'eq.air': 0.9, 'eq.bassmono': 0.9 }));
+  const L2 = new Float32Array(512);
+  const R2 = new Float32Array(512);
+  for (let i = 0; i < 512; i++) {
+    L2[i] = 0.4 * Math.sin((2 * Math.PI * 140 * i) / sr);
+    R2[i] = 0.1 * Math.cos((2 * Math.PI * 4000 * i) / sr);
+  }
+  for (let pos = 0; pos < 512; pos += 32) eq.process(L2, R2, pos, 32, effB);
+  let maxDiff = 0;
+  for (let i = 0; i < 512; i++) {
+    assert.ok(Number.isFinite(L2[i]) && Number.isFinite(R2[i]));
+    if (i > 0) maxDiff = Math.max(maxDiff, Math.abs(L2[i] - L2[i - 1]), Math.abs(R2[i] - R2[i - 1]));
+  }
+  assert.ok(maxDiff < 0.25, `unexpected transient after reset: maxDiff=${maxDiff.toFixed(4)}`);
+});
