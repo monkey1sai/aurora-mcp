@@ -41,8 +41,8 @@ float('amp.vel', 'Velocity', '力度感應', 0, 1, 0.5, { group: 'amp', unit: '%
 float('amp.pan', 'Pan', '聲像', -1, 1, 0, { group: 'amp', unit: 'pan', mod: true });
 
 // ───────────────────────── Sources ─────────────────────────
-export const WAVETABLES = ['analog', 'harmonic', 'vowels', 'pulse', 'organ', 'glass', 'sync', 'digital', 'strings', 'growl'];
-export const WAVETABLE_LABELS = ['Analog Morph', 'Harmonic Sweep', 'Vowels', 'Pulse Width', 'Organ', 'Glass', 'Sync Sweep', 'Digital', 'Strings', 'Growl'];
+export const WAVETABLES = ['analog', 'harmonic', 'vowels', 'pulse', 'organ', 'glass', 'sync', 'digital', 'strings', 'growl', 'airChoir', 'silkBell', 'modernSaw', 'popBrass'];
+export const WAVETABLE_LABELS = ['Analog Morph', 'Harmonic Sweep', 'Vowels', 'Pulse Width', 'Organ', 'Glass', 'Sync Sweep', 'Digital', 'Strings', 'Growl', 'Air Choir', 'Silk Bell', 'Modern Saw', 'Pop Brass'];
 
 for (const o of ['osc1', 'osc2']) {
   const n = o === 'osc1' ? '1' : '2';

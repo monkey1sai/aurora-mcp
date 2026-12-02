@@ -436,6 +436,107 @@ function fillGrowl(x, f, A, B) {
   addSampled(A, B, sampBuf);
 }
 
+// 10 · airChoir: warm pop vocal/choir formants (O → A → E, alto/tenor reference) + soft airy upper partials
+const AIR_CHOIR_F0 = 220; // A3 reference pitch
+const AIR_CHOIR_PATH = [
+  [[420, 820, 2500, 3250], [75, 95, 180, 260]],   // O (warm rounded choir)
+  [[680, 1120, 2650, 3400], [95, 110, 200, 280]], // A (open warm pop vowel)
+  [[440, 1750, 2750, 3550], [85, 120, 210, 280]], // E (airy bright choir)
+];
+const airChoirPhases = randomPhases(0xa1ac0);
+function fillAirChoir(x, f, A, B) {
+  const s = x * (AIR_CHOIR_PATH.length - 1);
+  const i = Math.min(AIR_CHOIR_PATH.length - 2, Math.floor(s));
+  const t = smooth(s - i);
+  const [Fa, Ba] = AIR_CHOIR_PATH[i], [Fb, Bb] = AIR_CHOIR_PATH[i + 1];
+  for (let j = 0; j < 4; j++) {
+    fF[j] = Math.exp(lerp(Math.log(Fa[j]), Math.log(Fb[j]), t));
+    fBW[j] = lerp(Ba[j], Bb[j], t);
+  }
+  const tilt = lerp(1.25, 0.92, smooth(x));
+  for (let k = 1; k <= H; k++) {
+    const fk = k * AIR_CHOIR_F0;
+    if (fk > 12000) break;
+    cascade(fk, fF, fBW, 4, cplx);
+    const deNasal = 1 - 0.35 * bp(fk, 3000, 3.5);
+    const lpf = 1 / Math.sqrt(1 + (fk / 7500) ** 4);
+    const src = Math.pow(k, -tilt) * deNasal * lpf;
+    const mag = src * Math.hypot(cplx[0], cplx[1]);
+    const ph = Math.atan2(cplx[1], cplx[0]);
+    addPartial(A, B, k, mag, ph);
+    if (k >= 12 && k <= 32) {
+      const airWin = Math.sin((Math.PI * (k - 11)) / 22);
+      const airAmp = (0.04 + 0.08 * x) * airWin * Math.pow(k / 12, -0.8);
+      addPartial(A, B, k, airAmp, airChoirPhases[k]);
+    }
+  }
+}
+
+// 11 · silkBell: pure fundamental + octave morphing into glossy crystalline pop bell / tine harmonics
+const SILK_BELL_MODES = [1, 2, 3, 5, 7, 9, 14];
+const SILK_BELL_WEIGHTS = [1.0, 0.55, 0.42, 0.28, 0.18, 0.12, 0.08];
+const SILK_BELL_POW = [0, 0.6, 0.7, 0.9, 1.1, 1.3, 1.5];
+const SILK_SHIMMER = [2.012, 4.025, 6.04, 10.06, 14.08];
+const silkBellPhases = randomPhases(0x511cb);
+function fillSilkBell(x, f, A, B) {
+  const s = smooth(x);
+  addPartial(A, B, 1, 1.0, 0);
+  addPartial(A, B, 2, lerp(0.18, SILK_BELL_WEIGHTS[1], s) / (1 + (2 / 16) ** 2), 0);
+  for (let m = 2; m < SILK_BELL_MODES.length; m++) {
+    const k = SILK_BELL_MODES[m];
+    const roll = 1 / (1 + (k / 16) ** 2);
+    const amp = SILK_BELL_WEIGHTS[m] * Math.pow(s, SILK_BELL_POW[m]) * roll;
+    addPartial(A, B, k, amp, (silkBellPhases[k] - Math.PI) * 0.15 * s);
+  }
+  for (let j = 0; j < SILK_SHIMMER.length; j++) {
+    const r = SILK_SHIMMER[j];
+    const amp = 0.05 * s / (1 + (r / 12) ** 2);
+    addPartialFrac(A, B, r, amp, silkBellPhases);
+  }
+  addPartialFrac(A, B, 17.2, 0.02 * s * s, silkBellPhases);
+  addPartialFrac(A, B, 21.4, 0.014 * s * s, silkBellPhases);
+}
+
+// 12 · modernSaw: warm Moog-tilted saw morphing into sculpted modern pop hyper-saw / bright saw
+const modernSawPhases = randomPhases(0x30d5a);
+function fillModernSaw(x, f, A, B) {
+  const s = smooth(x);
+  const tilt = lerp(1.38, 0.88, s);
+  const fc = lerp(14, 96, s * s);
+  for (let k = 1; k <= H; k++) {
+    const lpf = 1 / Math.sqrt(1 + (k / fc) ** 4);
+    const sculpt = 1 + 0.12 * s * Math.sin(k * 0.43 + s * 2.5);
+    const gloss = 1 + 0.35 * s * bp(k, 16, 0.9);
+    const amp = Math.pow(k, -tilt) * sculpt * gloss * lpf;
+    const ph = k === 1 ? 0 : s * 0.65 * (modernSawPhases[k] - Math.PI) * Math.min(1, k / 6);
+    addPartial(A, B, k, amp, ph);
+  }
+}
+
+// 13 · popBrass: mellow French-horn fundamental morphing into lush City-Pop / analog poly-brass sweep
+const popBrassPhases = randomPhases(0xb4a55);
+function fillPopBrass(x, f, A, B) {
+  const s = smooth(x);
+  const peakK = lerp(2.2, 5.5, s);
+  const upperSlope = lerp(2.6, 1.4, s);
+  for (let k = 1; k <= 64; k++) {
+    let amp;
+    if (k === 1) {
+      amp = 1.0;
+    } else if (k <= 8) {
+      const base = k === 2 ? 0.32 : k === 3 ? 0.14 : 0.04;
+      const target = Math.pow(k, -0.72) * (1 + 0.28 * bp(k, peakK, 1.4));
+      const bloom = Math.pow(s, 0.55 + 0.08 * (k - 2));
+      amp = lerp(base, target, bloom);
+    } else {
+      const env8 = Math.pow(8, -0.72) * (1 + 0.28 * bp(8, peakK, 1.4)) * Math.pow(s, 0.55 + 0.08 * 6);
+      amp = env8 * Math.pow(k / 8, -upperSlope) / Math.sqrt(1 + (k / 28) ** 4);
+    }
+    const ph = k < 3 ? 0 : (popBrassPhases[k] - Math.PI) * 0.18 * s;
+    addPartial(A, B, k, amp, ph);
+  }
+}
+
 const DEFS = [
   { id: 'analog', fill: fillAnalog, norm: 'none', freqRatio: 1 },
   { id: 'harmonic', fill: fillHarmonic, norm: 'frame', freqRatio: 1 },
@@ -447,6 +548,10 @@ const DEFS = [
   { id: 'digital', fill: fillDigital, norm: 'frame', freqRatio: 1 },
   { id: 'strings', fill: fillStrings, norm: 'frame', freqRatio: 1 },
   { id: 'growl', fill: fillGrowl, norm: 'frame', freqRatio: 1 },
+  { id: 'airChoir', fill: fillAirChoir, norm: 'frame', freqRatio: 1 },
+  { id: 'silkBell', fill: fillSilkBell, norm: 'frame', freqRatio: 1 },
+  { id: 'modernSaw', fill: fillModernSaw, norm: 'frame', freqRatio: 1 },
+  { id: 'popBrass', fill: fillPopBrass, norm: 'frame', freqRatio: 1 },
 ];
 if (DEFS.length !== WAVETABLES.length || DEFS.some((d, i) => d.id !== WAVETABLES[i])) {
   throw new Error('wavetables.js: table list out of sync with params.js WAVETABLES');
@@ -566,4 +671,4 @@ export function getWavetableFrame(tableIndex, position, size = 256) {
 }
 
 /** Reference pitch (Hz) at which formant-based tables sound "as designed" (UI hint). */
-export const WAVETABLE_REF_HZ = { vowels: VOWEL_F0, strings: STRING_F0, growl: GROWL_F0 };
+export const WAVETABLE_REF_HZ = { vowels: VOWEL_F0, strings: STRING_F0, growl: GROWL_F0, airChoir: AIR_CHOIR_F0 };
