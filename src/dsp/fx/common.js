@@ -215,7 +215,7 @@ export function rbjHighShelf(out, o, f, db, sr, S = 1) {
   out[o + 4] = ((A + 1) - (A - 1) * cs - sq) / a0;
 }
 
-/** RBJ low-pass (used for anti-alias pre-filters). */
+/** RBJ low-pass (used for anti-alias pre-filters and crossovers). */
 export function rbjLowpass(out, o, f, q, sr) {
   const w = (2 * Math.PI * f) / sr;
   const cs = Math.cos(w), sn = Math.sin(w);
@@ -224,6 +224,19 @@ export function rbjLowpass(out, o, f, q, sr) {
   out[o] = (1 - cs) / 2 / a0;
   out[o + 1] = (1 - cs) / a0;
   out[o + 2] = (1 - cs) / 2 / a0;
+  out[o + 3] = (-2 * cs) / a0;
+  out[o + 4] = (1 - al) / a0;
+}
+
+/** RBJ high-pass (complementary crossover companion). */
+export function rbjHighpass(out, o, f, q, sr) {
+  const w = (2 * Math.PI * f) / sr;
+  const cs = Math.cos(w), sn = Math.sin(w);
+  const al = sn / (2 * q);
+  const a0 = 1 + al;
+  out[o] = (1 + cs) / 2 / a0;
+  out[o + 1] = -(1 + cs) / a0;
+  out[o + 2] = (1 + cs) / 2 / a0;
   out[o + 3] = (-2 * cs) / a0;
   out[o + 4] = (1 - al) / a0;
 }

@@ -150,15 +150,15 @@ function peak(fs, f0, g, q) {
 function buildEq(ctx, scope) {
   const { c, k } = fxCard(ctx, scope, 'eq', 'sliders', 'card--eq');
   const viz = h('div.fx-viz');
-  c.body.append(viz, row(k('eq.low'), k('eq.mid'), k('eq.midfreq'), k('eq.high')), row(k('comp.amount', { size: 'md' })));
-  ctx.binder.watch(scope, ['eq.low', 'eq.mid', 'eq.midfreq', 'eq.high', 'macro1', 'macro2', 'macro3', 'macro4'], () => {
+  c.body.append(viz, row(k('eq.low'), k('eq.mid'), k('eq.midfreq'), k('eq.high')), row(k('eq.air'), k('eq.bassmono'), k('comp.amount', { size: 'md' })));
+  ctx.binder.watch(scope, ['eq.low', 'eq.mid', 'eq.midfreq', 'eq.high', 'eq.air', 'macro1', 'macro2', 'macro3', 'macro4'], () => {
     const e = id => ctx.binder.effective(id);
     const fs = 48000;
-    const L = shelf(fs, 120, e('eq.low'), false), M = peak(fs, e('eq.midfreq'), e('eq.mid'), 0.9), Hs = shelf(fs, 8000, e('eq.high'), true);
+    const L = shelf(fs, 120, e('eq.low'), false), M = peak(fs, e('eq.midfreq'), e('eq.mid'), 0.9), Hs = shelf(fs, 8000, e('eq.high'), true), Air = shelf(fs, 12000, e('eq.air') * 4.5, true);
     let d = '';
     for (let i = 0; i <= 80; i++) {
       const fq = 20 * Math.pow(1000, i / 80), w = 2 * Math.PI * fq / fs;
-      const db = biquadDb(...L, w) + biquadDb(...M, w) + biquadDb(...Hs, w);
+      const db = biquadDb(...L, w) + biquadDb(...M, w) + biquadDb(...Hs, w) + biquadDb(...Air, w);
       d += `${i ? 'L' : 'M'}${f1(2 + (i / 80) * 96)} ${f1(30 - Math.max(-14, Math.min(14, db)) * 1.9)}`;
     }
     viz.innerHTML = `<svg viewBox="0 0 100 60" preserveAspectRatio="none"><path d="M2 30H98" stroke="rgba(140,160,220,.2)" stroke-width=".8"/><path d="${d} L98 60 L2 60Z" fill="${PINK}" opacity=".10"/><path d="${d}" fill="none" stroke="${PINK}" stroke-width="1.8" vector-effect="non-scaling-stroke"/></svg>`;

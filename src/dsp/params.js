@@ -250,6 +250,8 @@ float('eq.low', 'Low', '低頻', -12, 12, 0, { group: 'eq', unit: 'dB' });
 float('eq.mid', 'Mid', '中頻', -12, 12, 0, { group: 'eq', unit: 'dB' });
 float('eq.midfreq', 'Mid Freq', '中頻頻點', 200, 8000, 1000, { group: 'eq', unit: 'Hz', curve: 'exp' });
 float('eq.high', 'High', '高頻', -12, 12, 0, { group: 'eq', unit: 'dB' });
+float('eq.air', 'Air', '空氣光澤', 0, 1, 0, { group: 'eq', unit: '%' });
+float('eq.bassmono', 'Bass Mono', '低頻單聲道', 0, 1, 0, { group: 'eq', unit: '%' });
 float('comp.amount', 'Glue', '壓縮黏合', 0, 1, 0, { group: 'eq', unit: '%' });
 
 // ───────────────────────── Macros ─────────────────────────

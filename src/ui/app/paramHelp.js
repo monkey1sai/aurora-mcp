@@ -53,6 +53,8 @@ const HELP = {
   'reverb.damp': ['高頻衰減：殘響中的高音消失得多快，越高越溫暖', 'Damping: how fast highs fade in the tail — more is warmer'],
   'reverb.shimmer': ['微光：在殘響裡加入高八度的光暈', 'Shimmer: adds an octave-up halo to the reverb tail'],
   '*.mix': ['乾濕比：原聲與效果聲的比例', 'Mix: balance of the dry sound and the effect'],
+  'eq.air': ['空氣光澤：在 12 kHz 加入絲滑高頻氣息與柔和泛音光澤', 'Air: adds silky 12 kHz high-shelf lift and gentle harmonic sheen'],
+  'eq.bassmono': ['低頻單聲道：把 140 Hz 以下的側邊資訊收束為單聲道，讓低頻更集中有力', 'Bass mono: tightens stereo side energy below 140 Hz toward mono for a focused low end'],
   'comp.amount': ['壓縮黏合：讓整體音量更緊密、更一致', 'Glue: gentle compression that holds the mix together'],
   'amp.vel': ['力度感應：彈得越用力越大聲的程度', 'Velocity: how much harder playing gets louder'],
 };
