@@ -12,6 +12,8 @@ for(const mode of ['legacy','auto'])test('official SDK HTTP client '+mode+' disc
   try{
     await client.connect(new StreamableHTTPClientTransport(new URL(app.url+'/mcp')));
     const listed=await client.listTools();assert.ok(listed.tools.length>=28);assert.ok(listed.tools.every(t=>t.inputSchema&&t.outputSchema));
+    const size=JSON.stringify(listed.tools).length;assert.ok(size<100_000,'tools/list is loaded into the client context, got '+size+' characters');
+    assert.ok(listed.tools.find(t=>t.name==='render_audio').inputSchema.properties.project.properties.tracks,'render_audio spells out the project structure');
     const cap=data(await client.callTool({name:'get_capabilities',arguments:{}}));assert.equal(cap.render,'node-worker');
     const project=data(await client.callTool({name:'design_sound_effect',arguments:{type:'ui',seconds:0.2}})).project;
     const changed=data(await client.callTool({name:'set_parameters',arguments:{project,values:{'filter.cutoff':1200}}})).project;assert.equal(changed.revision,1);
