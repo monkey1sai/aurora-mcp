@@ -100,6 +100,8 @@ export class RenderJob {
       if (url.pathname === '/create' && request.method === 'POST') {
         if (await storage.get('job')) return json({ error: 'ALREADY_CREATED' }, 409);
         const raw = await boundedBody(request, LIMITS.jsonBytes + 2000), value = JSON.parse(new TextDecoder().decode(raw));
+        // The AI cannot measure a browser render beforehand, so quiet output is raised unless it opts out.
+        value.options = { normalize: true, ...value.options };
         validateProject(value.project); value.plan = cloudPlan(value.project, value.options); value.expiresAt = Date.now() + TTL; value.status = 'queued';
         // A single SQLite storage value is bounded; split larger project JSON.
         const encoded = new TextEncoder().encode(JSON.stringify(value.project));

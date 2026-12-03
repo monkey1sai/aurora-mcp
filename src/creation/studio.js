@@ -65,7 +65,7 @@ async function enableAudio() { context??=new AudioContext();await context.resume
 function stop(){playEpoch++;if(source){try{source.stop();}catch{}source=null;}}
 function cancel(announce=true){if(worker){worker.terminate();worker=null;renderId++;const cancelPromise=renderCancel;renderCancel=null;cancelPromise?.();$('cancel').disabled=true;if(announce)status('已取消渲染。');}}
 function render(exactOptions) {
-  cancel(false);const id=++renderId, options=exactOptions || {sampleRate:Number($('sample-rate').value),tailSeconds:Number($('tail').value),bitDepth:24};
+  cancel(false);const id=++renderId, options=exactOptions || {sampleRate:Number($('sample-rate').value),tailSeconds:Number($('tail').value),bitDepth:24,normalize:Boolean(job)};
   $('cancel').disabled=false;status('正在將 '+project.tracks.length+' 個聲部渲染成 WAV…');
   return new Promise((resolve,reject)=>{
     const w=new Worker(new URL('./render-worker.js',import.meta.url),{type:'module'});worker=w;
@@ -127,7 +127,7 @@ $('endpoint').value=location.origin+'/mcp';$('recipe-label').hidden=true;$('styl
 const job=new URLSearchParams(location.search).get('job');
 if(job){try{
   const data=await request('/jobs/'+encodeURIComponent(job));replace(data.project);
-  $('sample-rate').value=data.options.sampleRate||24000;$('tail').value=data.options.tailSeconds??2;
+  $('sample-rate').value=data.options.sampleRate||24000;$('tail').value=data.options.tailSeconds??(data.options.loop?0:2);
   $('cloud-job').textContent='此作品由 MCP 建立。提供給 AI 時會使用原始作品及指定的輸出設定，包含位元深度；頁面上的後續修改請另外匯出。檔案公開且 1 小時後失效，請勿使用私人素材。';
   const button=document.createElement('button');button.textContent=data.status==='artifact-ready'?'音訊已提供給 AI':'渲染原始作品並提供下載給 AI';button.disabled=data.status==='artifact-ready';
   button.addEventListener('click',async()=>{button.disabled=true;try{

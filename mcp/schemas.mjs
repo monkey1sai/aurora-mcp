@@ -42,7 +42,7 @@ const projectObject = () => z.object({ version: z.literal('1.0.0'), title: z.str
 // ProjectFull spells out the structure once (render_audio); every other tool refers to it.
 export const ProjectFull = projectObject();
 export const Project = advertise(projectObject(), { type: 'object', description: 'Complete project value returned by the previous tool. Structure: see render_audio.' });
-export const RenderOptions = z.object({ sampleRate: z.union([z.literal(16000), z.literal(24000), z.literal(44100), z.literal(48000)]).optional(), tailSeconds: n(0, 8).optional(), bitDepth: z.union([z.literal(16), z.literal(24)]).optional(), loop: z.boolean().optional(), fadeSeconds: n(0, 0.2).optional() }).strict();
+export const RenderOptions = z.object({ sampleRate: z.union([z.literal(16000), z.literal(24000), z.literal(44100), z.literal(48000)]).optional(), tailSeconds: n(0, 8).optional(), bitDepth: z.union([z.literal(16), z.literal(24)]).optional(), loop: z.boolean().optional().describe('Seamless loop: leave tailSeconds at 0.'), fadeSeconds: n(0, 0.2).optional(), normalize: z.boolean().optional().describe('Raise quiet output to a usable level. Default: on in cloud, off locally.') }).strict();
 export const Create = z.object({ title: z.string().min(1).max(100).optional(), kind: z.enum(['music', 'sound', 'sfx']).optional(), seed: i(1, 4294967295).optional(), axes: Axes.optional(), patch: Patch.optional() }).strict();
 export const ProjectInput = z.object({ project: Project }).strict();
 export const Index = i(0, 7).default(0);

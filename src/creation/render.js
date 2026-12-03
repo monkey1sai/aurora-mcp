@@ -3,16 +3,17 @@ import { Ensemble, SafetyBus } from '../dsp/ensemble.js';
 import { validateProject, LIMITS, bounded, choice, fail } from './project.js';
 export function renderPlan(project, options = {}) {
   validateProject(project);
-  for (const k of Object.keys(options)) if (!['sampleRate', 'tailSeconds', 'bitDepth', 'loop', 'fadeSeconds'].includes(k)) fail('INVALID_ARGUMENT', 'Unknown render option ' + k);
-  const sampleRate = options.sampleRate ?? 24000, tailSeconds = options.tailSeconds ?? 2, bitDepth = options.bitDepth ?? 24;
+  for (const k of Object.keys(options)) if (!['sampleRate', 'tailSeconds', 'bitDepth', 'loop', 'fadeSeconds', 'normalize'].includes(k)) fail('INVALID_ARGUMENT', 'Unknown render option ' + k);
+  const sampleRate = options.sampleRate ?? 24000, tailSeconds = options.tailSeconds ?? (options.loop ? 0 : 2), bitDepth = options.bitDepth ?? 24;
   choice(sampleRate, [16000, 24000, 44100, 48000], 'sampleRate'); choice(bitDepth, [16, 24], 'bitDepth');
   bounded(tailSeconds, 0, 8, 'tailSeconds'); bounded(options.fadeSeconds ?? 0.02, 0, 0.2, 'fadeSeconds');
   if (options.loop !== undefined && typeof options.loop !== 'boolean') fail('INVALID_ARGUMENT', 'loop must be boolean');
+  if (options.normalize !== undefined && typeof options.normalize !== 'boolean') fail('INVALID_ARGUMENT', 'normalize must be boolean');
   const contentSeconds = project.lengthBeats * 60 / project.globals['global.bpm'], seconds = contentSeconds + tailSeconds;
   if (seconds > LIMITS.seconds) fail('RESOURCE_LIMIT', 'Content plus tail exceeds 180s; shorten project or tail');
   const frames = Math.ceil(seconds * sampleRate), bytes = 44 + frames * 2 * bitDepth / 8;
   if (bytes > LIMITS.outputBytes) fail('RESOURCE_LIMIT', 'Output exceeds byte budget');
-  return { sampleRate, tailSeconds, bitDepth, contentSeconds, seconds, frames, bytes, loop: options.loop ?? false, fadeSeconds: options.fadeSeconds ?? 0.02 };
+  return { sampleRate, tailSeconds, bitDepth, contentSeconds, seconds, frames, bytes, loop: options.loop ?? false, fadeSeconds: options.fadeSeconds ?? 0.02, normalize: options.normalize ?? false };
 }
 export function timedEvents(events, bpm) {
   const spb = 60 / bpm, out = [];
@@ -60,7 +61,10 @@ export function renderProject(project, options = {}) {
     if (!Number.isFinite(L[i]) || !Number.isFinite(R[i])) fail('NONFINITE_AUDIO', 'DSP generated nonfinite audio');
     const v = Math.max(Math.abs(L[i]), Math.abs(R[i])); peak = Math.max(peak, v); energy += (L[i] ** 2 + R[i] ** 2) / 2; if (i >= tailStart) tailPeak = Math.max(tailPeak, v);
   }
-  const gain = peak > 0.966 ? 0.966 / peak : 1, fade = Math.min(Math.round(plan.fadeSeconds * sr), Math.floor(L.length / 2));
+  let gain = peak > 0.966 ? 0.966 / peak : 1;
+  // normalize only raises: up to -1 dBFS peak or -18 dBFS RMS, whichever comes first, and never by more than 40 dB so residue stays quiet.
+  if (plan.normalize && peak >= 0.00001) gain = Math.max(gain, Math.min(100, 0.891 / peak, 0.126 / Math.sqrt(energy / L.length)));
+  const fade = Math.min(Math.round(plan.fadeSeconds * sr), Math.floor(L.length / 2));
   for (let i = 0; i < L.length; i++) {
     let envelope = gain;
     if (i >= L.length - fade) envelope *= (L.length - 1 - i) / Math.max(1, fade - 1);
@@ -68,8 +72,10 @@ export function renderProject(project, options = {}) {
     L[i] *= envelope; R[i] *= envelope;
   }
   const warnings = [];
-  if (tailPeak > 0.0001 || lastActive > 0) warnings.push('TAIL_FADED_AT_BUDGET: increase tailSeconds for a longer natural decay');
+  // A loop is meant to be cut at its end; a longer tail would break the join.
+  if (!plan.loop && (tailPeak > 0.0001 || lastActive > 0)) warnings.push('TAIL_FADED_AT_BUDGET: increase tailSeconds for a longer natural decay');
   if (peak < 0.00001) warnings.push('SILENT_OUTPUT: inspect notes, envelopes, source levels and track mute');
+  if (gain > 1) warnings.push('LEVEL_RAISED: quiet output raised by ' + (20 * Math.log10(gain)).toFixed(1) + ' dB; set normalize false to keep the original level');
   if (gain < 1) warnings.push('PEAK_ATTENUATED: output gain reduced to -0.3 dBFS ceiling');
   return { L, R, plan, metrics: { peakDbFS: 20 * Math.log10(Math.max(1e-12, peak * gain)), rmsDbFS: 10 * Math.log10(Math.max(1e-24, energy / L.length * gain ** 2)), renderMs: performance.now() - started, frames: L.length, sampleRate: sr, seconds: plan.seconds, tracks: project.tracks.length, seed: project.seed, engineVersion: project.provenance?.source || 'aurora-synth', warnings } };
 }
