@@ -45,7 +45,7 @@ export async function issueAndDeliver(env, { orderId, email, source, origin }) {
   const res = await call(env, 'issue', { orderId: id, email, source });
   if (res.status === 400) throw new Error('INVALID_ORDER: orderId or email is invalid');
   const data = await readStore(res);
-  if (!data.created) return { created: false };
+  if (!data.created) return { created: false, delivery: data.delivery };
   return { created: true, delivery: await deliver(env, { orderId: id, email, key: data.key, origin }) };
 }
 

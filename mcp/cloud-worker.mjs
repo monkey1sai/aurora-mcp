@@ -6,6 +6,7 @@ import { extractKey, hashKey } from './licensing/keys.mjs';
 import { handleAdmin } from './licensing/admin.mjs';
 import { configured } from './licensing/config.mjs';
 import { handleInboundEmail } from './licensing/inbound.mjs';
+import { handleWebhook, WEBHOOK_PATH, MAX_WEBHOOK_BYTES } from './licensing/webhook.mjs';
 export { KeyStore } from './licensing/key-store.mjs';
 const UUID = /^[a-f0-9-]{36}$/;
 const CHUNK = 65536, TTL = 3600000;
@@ -34,7 +35,7 @@ async function boundedBody(request, maximum) {
 export default {
   // Portaly-specific parsing arrives later; until then every order mail lands in pending.
   async email(message, env, ctx) { await handleInboundEmail(message, env, { parse: () => null }); },
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     // Same-origin website requests or non-browser MCP clients. Never accept a foreign web Origin.
     const origin = request.headers.get('origin');
@@ -42,6 +43,18 @@ export default {
     const admin = await handleAdmin(request, env); if (admin) return admin;
     if (url.pathname === '/health') return json({ status: 'ok', mcp: '/mcp', render: 'browser-worker', protocol: ['2026-07-28', 'legacy-stateless'] });
     if (url.pathname === '/rooms' || url.pathname.startsWith('/rooms/')) return json({ error: 'BROWSER_CONTROL_LOCAL_ONLY', message: 'Live control uses the loopback Node server. This public endpoint cannot control another visitor.' }, 403);
+    if (url.pathname === WEBHOOK_PATH) {
+      if (request.method !== 'POST') return json({ error: 'METHOD_NOT_ALLOWED' }, 405);
+      if (!env.LIMITER || !env.KEYS) return json({ error: 'LIMITER_AND_KEYS_REQUIRED' }, 503);
+      const limit = await env.LIMITER.limit({ key: 'webhook:' + (request.headers.get('cf-connecting-ip') || 'unknown') });
+      if (!limit.success) return json({ error: 'RATE_LIMIT' }, 429);
+      let bytes;
+      try { bytes = await boundedBody(request, MAX_WEBHOOK_BYTES); } catch { return json({ error: 'PAYLOAD_REJECTED' }, 413); }
+      // The key mail must still go out if the sender hangs up early.
+      const handled = handleWebhook(bytes, request.headers, env);
+      ctx?.waitUntil(handled);
+      return handled;
+    }
     const isMcp = url.pathname === '/mcp' || url.pathname.startsWith('/mcp/k/');
     if (isMcp || url.pathname.startsWith('/jobs/')) {
       if (!env.LIMITER || !env.BUDGET || (isMcp && !env.KEYS)) return json({ error: 'LIMITER_AND_BUDGET_REQUIRED' }, 503);
