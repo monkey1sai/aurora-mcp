@@ -3,7 +3,7 @@ import { generateKey, hashKey, normalizeEmail } from './keys.mjs';
 export const BUYER_DAILY_REQUESTS = 500;
 export const BUYER_DAILY_JOBS = 10;
 
-const SOURCES = new Set(['email', 'csv', 'manual']);
+const SOURCES = new Set(['email', 'csv', 'manual', 'webhook']);
 const STATUSES = new Set(['active', 'disabled']);
 const DELIVERIES = new Set(['sent', 'failed']);
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -71,7 +71,8 @@ const ROUTES = {
     const e = validEmail(email);
     if (!isText(orderId) || !e || !SOURCES.has(source)) return invalid();
     const { key, hash } = await newKey();
-    if (await txn.get('order:' + orderId)) return json({ created: false });
+    const existing = await txn.get('order:' + orderId);
+    if (existing) return json({ created: false, delivery: (await txn.get('key:' + existing))?.delivery });
     await txn.put('key:' + hash, {
       kind: 'buyer', orderId, email: e, status: 'active', source, delivery: 'pending', createdAt: new Date().toISOString(),
     });
@@ -154,9 +155,11 @@ const ROUTES = {
     return json({ keys, pending });
   },
 
-  async '/pending-add'(txn, { reason, orderId, email, detail }) {
+  // A caller-supplied id makes the item unique: repeats return 200 and store nothing new.
+  async '/pending-add'(txn, { id, reason, orderId, email, detail }) {
     if (!isText(reason)) return invalid();
-    const item = { id: crypto.randomUUID(), reason, detail: typeof detail === 'string' ? detail.slice(0, 500) : '', createdAt: new Date().toISOString() };
+    if (isText(id) && await txn.get('pending:' + id)) return json({ id });
+    const item = { id: isText(id) ? id : crypto.randomUUID(), reason, detail: typeof detail === 'string' ? detail.slice(0, 500) : '', createdAt: new Date().toISOString() };
     if (isText(orderId)) item.orderId = orderId;
     if (isText(email)) item.email = normalizeEmail(email);
     await txn.put('pending:' + item.id, item);

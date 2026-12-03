@@ -13,7 +13,7 @@ test('issue is idempotent per orderId and normalizes email', async () => {
   const s = store(); const a = await call(s, '/issue', { orderId: 'O1', email: ' A@B.com', source: 'email' });
   assert.equal(a.status, 201); const { key } = await a.json(); assert.match(key, /^aur_/);
   const b = await call(s, '/issue', { orderId: 'O1', email: 'x@y.com', source: 'csv' });
-  assert.equal(b.status, 200); assert.deepEqual(await b.json(), { created: false });
+  assert.equal(b.status, 200); assert.deepEqual(await b.json(), { created: false, delivery: 'pending' });
   const list = await (await call(s, '/list', {})).json(); assert.equal(list.keys[0].email, 'a@b.com');
   assert.equal(list.keys[0].delivery, 'pending');
   assert.equal(JSON.stringify(list).includes(key), false);

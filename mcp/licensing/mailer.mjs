@@ -42,6 +42,7 @@ export async function sendMail(env, { to, subject, text, html }) {
   if (!env.RESEND_API_KEY || !configured(env.MAIL_FROM)) throw new Error('MAIL_NOT_CONFIGURED');
   const res = await fetch('https://api.resend.com/emails', {
     method: 'POST',
+    signal: AbortSignal.timeout(10000),
     headers: { authorization: 'Bearer ' + env.RESEND_API_KEY, 'content-type': 'application/json' },
     body: JSON.stringify({ from: env.MAIL_FROM, to: [to], subject, text, html, ...(configured(env.OWNER_EMAIL) ? { reply_to: env.OWNER_EMAIL } : {}) }),
   });

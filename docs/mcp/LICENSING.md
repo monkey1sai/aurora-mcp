@@ -9,10 +9,27 @@
 | 項目 | 狀態 |
 |---|---|
 | 金鑰驗證、額度、管理頁 `/admin`、CSV 匯入補發、寄送金鑰信 | 已實作並有測試 |
-| 收信地址轉寄的訂單通知信 | 管線已實作，**但 Portaly 專用解析器尚未實作**（缺真實通知信樣本，見下） |
-| 正式部署 | 尚未進行 |
+| Portaly 商品 Webhook 自動發金鑰（`POST /hooks/portaly`） | 已上線；2026-12-03 以真實測試訂單驗證，金鑰信自動寄達 |
+| 收信地址轉寄的訂單通知信 | 備用管線，Portaly 專用解析器未實作；使用 Webhook 時不需要 |
 
-**重要：在 Portaly 專用解析器（Task 8）完成之前，每一封轉寄進來的訂單通知信都會進入管理頁的「待處理」，並寄一封通知信給創作者（`OWNER_EMAIL`），不會自動發金鑰。** 這段期間請用 CSV 匯入發放金鑰（見「日常操作」）。要啟用全自動發放，需要創作者用測試商品實際買一次，提供一封去識別化的新訂單通知信樣本。
+## Portaly 商品 Webhook（自動發金鑰）
+
+買家付款後，Portaly 把訂單送到 `https://<your-worker-origin>/hooks/portaly`，Worker 驗證簽章與商品 ID 後建立金鑰並寄給買家。同一訂單編號重送不會發第二把。
+
+設定：
+
+1. 產生一組隨機簽章金鑰（方法同下方 `ADMIN_TOKEN`），存進密碼管理器。
+2. `npx wrangler@4.133.0 secret put PORTALY_WEBHOOK_SECRET --config wrangler.mcp.jsonc`，貼上該值。
+3. Portaly 後台「商品管理」→「設定商品 Webhook」，填入上述網址與同一組簽章金鑰並啟用。
+
+行為：
+
+- `event` 為 `paid` 且 `productId` 等於 `PORTALY_PRODUCT_ID` 才發金鑰；其他商品與 `refund` 回 200 但不動作（退款不會自動停用金鑰，需要時在管理頁按「停用」）。
+- `PORTALY_WEBHOOK_SECRET`、`PORTALY_PRODUCT_ID`、`PUBLIC_ORIGIN` 任一未設定回 503；簽章不符回 401。
+- 缺訂單編號或 email 進「待處理」（`WEBHOOK_INVALID_ORDER`）；建立金鑰失敗回 500 並進「待處理」（`ISSUE_FAILED`）。兩者都會通知 `OWNER_EMAIL`。補救：先查金鑰清單，已有該訂單就按「重寄」，沒有才用 CSV 補發（CSV 會略過已存在的訂單）。
+- 簽章不符時進「待處理」（`WEBHOOK_SIGNATURE_REJECTED`）並通知一次；該項未清除前，當天不再重複。
+- 金鑰已建立但寄信未確認，而 Portaly 又重送時，進「待處理」（`DELIVERY_UNCONFIRMED`）；清單仍顯示 `pending` 就按「重寄」。
+- Portaly 官方文件沒有寫明 `X-Portaly-Signature` 的算法；由真實訂單確認為 `JSON.stringify(data)` 的 HMAC-SHA256（hex）。該訂單的 key 可能本來就已排序，所以也可能是簽 key 排序後的 JSON；日後出現簽章拒絕時先試排序版本。若算法不符，訂單會被拒絕並出現 `WEBHOOK_SIGNATURE_REJECTED`。排查時用 `npx wrangler@4.133.0 tail aurora-mcp` 觀看，不需啟用 Workers Logs。
 
 ## 金鑰如何使用
 
@@ -55,11 +72,12 @@ npx wrangler@4.133.0 secret put RESEND_API_KEY --config wrangler.mcp.jsonc
 | Secret | 用途 |
 |---|---|
 | `ADMIN_TOKEN` | 管理頁與 `/admin/api/*` 的登入權杖。自行產生一串夠長的隨機字串；與擁有者金鑰分開。未設定時管理 API 回 503 `ADMIN_NOT_CONFIGURED`。 |
+| `PORTALY_WEBHOOK_SECRET` | Portaly 商品 Webhook 的簽章金鑰，兩邊必須相同。 |
 | `RESEND_API_KEY` | Resend 寄信 API 金鑰。寄件網域需在 Resend 驗證（SPF／DKIM）。 |
 
-本機開發把這兩個值放 `.dev.vars`（已在 `.gitignore`，不要提交）。
+本機開發把這些值放 `.dev.vars`（已在 `.gitignore`，不要提交）。
 
-### Vars（`wrangler.mcp.jsonc` 的 `vars`，目前六個全是佔位值 `"set-before-deploy"`）
+### Vars（`wrangler.mcp.jsonc` 的 `vars`；佔位值為 `"set-before-deploy"`）
 
 | Var | 說明 |
 |---|---|
@@ -72,7 +90,7 @@ npx wrangler@4.133.0 secret put RESEND_API_KEY --config wrangler.mcp.jsonc
 
 這些值不是機密；改完後需重新部署。
 
-### Email Routing（收訂單通知信）
+### Email Routing（收訂單通知信；使用 Webhook 時可略過）
 
 1. 在 Cloudflare 託管的自訂網域啟用 Email Routing（`workers.dev` 不能收信）。
 2. 建立收信地址，建議使用不易猜測的別名，例如 `orders-<random>@<your-domain>`，Action 選「Send to a Worker」→ `aurora-mcp`。不建議用容易猜的 `orders@<your-domain>`：在 Task 8 加入驗證標頭（SPF／DKIM／DMARC）檢查之前，標頭 `From` 可被偽造，不易猜測的地址是目前唯一的緩衝。
@@ -89,9 +107,10 @@ npx wrangler@4.133.0 secret put RESEND_API_KEY --config wrangler.mcp.jsonc
 
 ## 部署前檢查清單
 
-- [ ] `wrangler secret put ADMIN_TOKEN`、`RESEND_API_KEY` 完成
-- [ ] `wrangler.mcp.jsonc` 六個 vars 填入真值（`PURCHASE_URL`、`MAIL_FROM`、`OWNER_EMAIL`、`ORDER_SENDER`、`PUBLIC_ORIGIN`、`PORTALY_PRODUCT_ID`）
+- [ ] `wrangler secret put ADMIN_TOKEN`、`RESEND_API_KEY`、`PORTALY_WEBHOOK_SECRET` 完成
+- [ ] `wrangler.mcp.jsonc` 五個 vars 填入真值（`PURCHASE_URL`、`MAIL_FROM`、`ORDER_SENDER`、`PUBLIC_ORIGIN`、`PORTALY_PRODUCT_ID`）；`OWNER_EMAIL` 只在 Cloudflare 後台設定，不寫進公開 repo（`keep_vars` 會在部署時保留它）
 - [ ] Resend 寄件網域已驗證，SPF／DKIM 通過
+- [ ] Portaly 商品 Webhook 已設定並啟用（此時 `ORDER_SENDER` 與下一項可略過）
 - [ ] 網域 Email Routing 已啟用，別名指向此 Worker，Portaly 通知信轉寄規則就緒
 - [ ] 確認將套用 migration `v3`（新增 `KeyStore` Durable Object，另有 `v1` `RenderJob`、`v2` `AdmissionBudget`）：`npx wrangler@4.133.0 deploy --config wrangler.mcp.jsonc --dry-run` 應列出 `KEYS` 綁定
 - [ ] 取得創作者的具體部署授權後才執行 `npm run deploy`
@@ -116,9 +135,11 @@ npx wrangler@4.133.0 secret put RESEND_API_KEY --config wrangler.mcp.jsonc
 
 ### 每天
 
-打開管理頁看「待處理」。每一項要不是用 CSV 補發、改 Email 後重寄，就是確認無需處理後清除。
+打開管理頁看「待處理」，也看金鑰清單有沒有寄送狀態停在 `pending` 的訂單（有就按「重寄」）。每一項要不是用 CSV 補發、改 Email 後重寄，就是確認無需處理後清除。
 
-### CSV 匯入補發（目前的主要發放方式）
+### CSV 匯入補發（Webhook 漏單時使用）
+
+> 第一次有 Webhook 訂單後，匯入前先核對 CSV 的「訂單編號」與金鑰清單的訂單編號是否相同；若不同，匯入會替同一買家再發一把。
 
 1. Portaly 後台下載買家 CSV，**以「訂單」模式匯出**，篩選選「有效訂單」，且只選本商品。訂單模式的欄位為：訂單編號、成立時間、狀態、商品ID、商品名稱、金額、幣別、Email、姓名、電話。匯出的狀態與商品篩選是選填的，沒篩就會含失敗／退款訂單與其他商品，所以務必設定 `PORTALY_PRODUCT_ID`，並在**第一次真實匯出時核對 `狀態` 欄實際出現的字串**（程式只拒絕含 退款／失敗／取消／refund／failed／cancel 的值，其他值一律視為有效；若實際字串不同，請依實況調整後再大量匯入）。
 2. 管理頁「匯入 Portaly 訂單 CSV」選檔案，按「匯入」。
