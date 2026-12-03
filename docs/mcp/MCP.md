@@ -31,7 +31,7 @@ stdio 範例（路徑改成你的 fork checkout；部分宿主要求在 UI 中�
 }
 ```
 
-HTTP 範例：先 `npm run mcp:http`，在支援 URL 型 MCP 的宿主新增 `http://127.0.0.1:8788/mcp`。這只供同一台主機上的 client 使用。公開 endpoint 必須在部署後以實際網址填入，不能把 loopback 當成遠端服務。
+HTTP 範例：先 `npm run mcp:http`，在支援 URL 型 MCP 的宿主新增 `http://127.0.0.1:8788/mcp`。這只供同一台主機上的 client 使用。公開 endpoint 為 `https://aurora-mcp.xshiujj.workers.dev/mcp`（Cloudflare，43 tools，渲染需使用者開 renderUrl）；不能把 loopback 當成遠端服務。
 
 雲端 endpoint（Cloudflare）需要購買取得的金鑰，本機 stdio／loopback 不需要。標頭形式（建議）：
 
@@ -108,4 +108,4 @@ Cloudflare：需購買金鑰（`Authorization: Bearer <key>` 或 `/mcp/k/<key>`�
 
 本機準備：`npm ci --ignore-scripts` → `npm run test:mcp` → `npm run build` → `npm run mcp:cloud:dev`。生產命令`npm run deploy`會寫入Cloudflare及建立Durable Object migration（含v3 `KeyStore`），必須先取得具體部署授權；部署前設定（secrets、vars、Email Routing、Resend）見 [金鑰授權操作手冊](LICENSING.md)。不要使用上游域名的舊部署命令。
 
-本 fork 尚未 push 實作或 deploy；既有網站仍是原静態合成器。完整無人值守遠端render需要可長期執行Node或另有運算後端，不能把瀏覽器協作版當成此目標完成。
+本 fork 的 MCP worker 已部署於 `https://aurora-mcp.xshiujj.workers.dev`（2026-12-02 線上確認）；上游 `aurora-synth` 網站仍是原靜態合成器，兩者分開。完整無人值守遠端render需要可長期執行Node或另有運算後端，不能把瀏覽器協作版當成此目標完成。
