@@ -20,6 +20,23 @@ test('five creative axes produce explicit and independently editable musical dec
   const dark=make({timbre:{brightness:0.1,space:0}});assert.notEqual(a.tracks[0].patch.params['filter.cutoff'],dark.tracks[0].patch.params['filter.cutoff']);
   const scale=[0,2,3,5,7,8,10];assert.ok(notes(a).every(e=>scale.includes(e.note%12)));
 });
+test('normalize raises a quiet render, never lowers one, and leaves silence silent',()=>{
+  const p=C.designSfx({type:'whoosh',seconds:0.5,seed:42}),o={sampleRate:16000,tailSeconds:0};p.tracks[0].gain=-20;
+  const plain=renderProject(p,o).metrics,loud=renderProject(p,{...o,normalize:true}).metrics;
+  assert.ok(plain.peakDbFS<-30);assert.ok(loud.peakDbFS>-12&&loud.peakDbFS<=-0.9,String(loud.peakDbFS));assert.ok(loud.rmsDbFS<=-17.9);
+  assert.equal(loud.warnings.some(w=>w.startsWith('LEVEL_RAISED')),true);
+  const hot=C.designSfx({type:'impact',seconds:0.5});hot.tracks[0].gain=6;
+  assert.ok(renderProject(hot,{...o,normalize:true}).metrics.peakDbFS>=renderProject(hot,o).metrics.peakDbFS-1e-9);
+  p.tracks[0].gain=-60;const faint=renderProject(p,o).metrics,raised=renderProject(p,{...o,normalize:true}).metrics;
+  assert.ok(faint.peakDbFS<-60);assert.ok(raised.peakDbFS-faint.peakDbFS<=40.001,'raised by at most 40 dB');
+  p.tracks[0].mute=true;assert.ok(renderProject(p,{...o,normalize:true}).metrics.peakDbFS<-100);
+});
+test('a loop has no tail unless one is requested, so it joins its own start',()=>{
+  const p=C.designSfx({type:'ui',seconds:0.5});
+  assert.equal(renderPlan(p,{loop:true}).tailSeconds,0);assert.equal(renderPlan(p,{loop:true,tailSeconds:1}).tailSeconds,1);assert.equal(renderPlan(p).tailSeconds,2);
+  const held=C.designSfx({type:'impact',seconds:0.5}),cut=o=>renderProject(held,{sampleRate:16000,tailSeconds:0,...o}).metrics.warnings.some(w=>w.startsWith('TAIL_FADED'));
+  assert.equal(cut({}),true);assert.equal(cut({loop:true}),false);
+});
 test('seeded project, automation and WAV are reproducible; changing a noise seed changes the WAV',()=>{
   const p=C.designSfx({type:'whoosh',seconds:0.5,seed:42});
   const a=render(p),b=render(p);assert.equal(hash(a.wav),hash(b.wav));

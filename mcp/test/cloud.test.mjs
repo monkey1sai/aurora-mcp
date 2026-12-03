@@ -16,6 +16,10 @@ test('cloud job validates actual WAV, refuses replacement and removes expired st
   assert.equal((await job.fetch(new Request('https://job/audio',{method:'PUT',body:wav}))).status,409);
   await job.alarm();assert.equal(state.storage.values.size,0);assert.equal((await job.fetch(new Request('https://job/status'))).status,404);
 });
+test('cloud jobs raise quiet output by default and keep an explicit opt-out',async()=>{
+  const create=async options=>{const job=new RenderJob({storage:new Storage()});await job.fetch(new Request('https://job/create',{method:'POST',body:JSON.stringify({id:crypto.randomUUID(),project:designSfx({type:'ui',seconds:.1}),options,origin:'https://test.example'})}));return (await (await job.fetch(new Request('https://job/project'))).json()).options;};
+  assert.equal((await create({sampleRate:16000})).normalize,true);assert.equal((await create({normalize:false})).normalize,false);
+});
 test('a slow PUT cannot commit past expiry, and a simultaneous PUT is rejected',async()=>{
   const {state,job,wav}=await setup();let writer;
   const body=new ReadableStream({start(c){writer=c;}});

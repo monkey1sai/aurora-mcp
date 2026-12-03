@@ -11,8 +11,11 @@ import {
 const n = (min, max) => z.number().min(min).max(max);
 const i = (min, max) => n(min, max).int();
 const param = p => p.type === 'bool' ? z.boolean() : p.type === 'enum' ? z.enum(p.options) : p.type === 'int' ? i(p.min, p.max) : n(p.min, p.max);
-export const Params = z.object(Object.fromEntries(PARAMS.map(p => [p.id, param(p).optional()]))).strict();
-export const PatchParams = z.object(Object.fromEntries(PARAMS.filter(p => p.scope !== 'global').map(p => [p.id, param(p).optional()]))).strict();
+// tools/list is loaded into the client's context, so schemas reused by dozens of tools advertise a short form. Validation stays full.
+const advertise = (schema, json) => { schema._zod.toJSONSchema = () => ({ ...json }); return schema; };
+const paramsJson = { type: 'object', additionalProperties: { type: ['boolean', 'number', 'string'] }, description: 'Native parameter id -> value, e.g. {"filter.cutoff":1200}. Ids and ranges: get_parameter_help.' };
+export const Params = advertise(z.object(Object.fromEntries(PARAMS.map(p => [p.id, param(p).optional()]))).strict(), paramsJson);
+export const PatchParams = advertise(z.object(Object.fromEntries(PARAMS.filter(p => p.scope !== 'global').map(p => [p.id, param(p).optional()]))).strict(), paramsJson);
 export const GlobalParams = z.object(Object.fromEntries(PARAMS.filter(p => p.scope === 'global').map(p => [p.id, param(p).optional()]))).strict();
 const Macro = z.object({ name: z.string().min(1).max(100), targets: z.array(z.object({ id: z.string(), amount: n(-1, 1) }).strict()).max(64) }).strict();
 export const Patch = z.object({ name: z.string().max(100).optional(), category: z.string().max(100).nullable().optional(), params: PatchParams, macros: z.array(Macro).max(4) }).strict();
@@ -35,8 +38,11 @@ export const Event = z.discriminatedUnion('type', [
   z.object({ beat, type: z.literal('ctrl'), kind: z.enum(['wheel', 'aftertouch', 'bend']), value: n(-1, 1) }).strict(),
 ]);
 export const Track = z.object({ name: z.string().min(1).max(100), role: z.string().min(1).max(100), patch: Patch, gain: n(-60, 6), pan: n(-1, 1), mute: z.boolean(), events: z.array(Event).max(8192) }).strict();
-export const Project = z.object({ version: z.literal('1.0.0'), title: z.string().min(1).max(100), kind: z.enum(['music', 'sound', 'sfx']), seed: i(1, 4294967295), axes: Axes, globals: GlobalParams, lengthBeats: n(0.05, 720), tracks: z.array(Track).min(1).max(8), revision: i(0, 1000000), provenance: z.object({ engine: z.string(), source: z.string() }).strict().optional() }).strict();
-export const RenderOptions = z.object({ sampleRate: z.union([z.literal(16000), z.literal(24000), z.literal(44100), z.literal(48000)]).optional(), tailSeconds: n(0, 8).optional(), bitDepth: z.union([z.literal(16), z.literal(24)]).optional(), loop: z.boolean().optional(), fadeSeconds: n(0, 0.2).optional() }).strict();
+const projectObject = () => z.object({ version: z.literal('1.0.0'), title: z.string().min(1).max(100), kind: z.enum(['music', 'sound', 'sfx']), seed: i(1, 4294967295), axes: Axes, globals: GlobalParams, lengthBeats: n(0.05, 720), tracks: z.array(Track).min(1).max(8), revision: i(0, 1000000), provenance: z.object({ engine: z.string(), source: z.string() }).strict().optional() }).strict();
+// ProjectFull spells out the structure once (render_audio); every other tool refers to it.
+export const ProjectFull = projectObject();
+export const Project = advertise(projectObject(), { type: 'object', description: 'Complete project value returned by the previous tool. Structure: see render_audio.' });
+export const RenderOptions = z.object({ sampleRate: z.union([z.literal(16000), z.literal(24000), z.literal(44100), z.literal(48000)]).optional(), tailSeconds: n(0, 8).optional(), bitDepth: z.union([z.literal(16), z.literal(24)]).optional(), loop: z.boolean().optional().describe('Seamless loop: leave tailSeconds at 0.'), fadeSeconds: n(0, 0.2).optional(), normalize: z.boolean().optional().describe('Raise quiet output to a usable level. Default: on in cloud, off locally.') }).strict();
 export const Create = z.object({ title: z.string().min(1).max(100).optional(), kind: z.enum(['music', 'sound', 'sfx']).optional(), seed: i(1, 4294967295).optional(), axes: Axes.optional(), patch: Patch.optional() }).strict();
 export const ProjectInput = z.object({ project: Project }).strict();
 export const Index = i(0, 7).default(0);
