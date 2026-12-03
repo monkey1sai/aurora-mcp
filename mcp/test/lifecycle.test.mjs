@@ -36,10 +36,10 @@ function memoryStorage(){const values=new Map();return {values,async get(k){retu
 test('public admission budget bounds jobs, bytes and requests and fails closed',async()=>{
   const storage=memoryStorage(),budget=new AdmissionBudget({storage});
   const reserve=input=>budget.fetch(new Request('https://budget/allow',{method:'POST',body:JSON.stringify(input)}));
-  for(let i=0;i<3;i++)assert.equal((await reserve({bytes:32000000})).status,200);
-  assert.equal((await reserve({bytes:5000000})).status,429);
+  for(let i=0;i<62;i++)assert.equal((await reserve({bytes:32000000})).status,200);
+  assert.equal((await reserve({bytes:32000000})).status,429);
   assert.equal((await reserve({bytes:32000001})).status,400);
-  const day=new Date().toISOString().slice(0,10);await storage.put('counter',{day,requests:4999,jobs:20,bytes:0});
+  const day=new Date().toISOString().slice(0,10);await storage.put('counter',{day,requests:49999,jobs:200,bytes:0});
   assert.equal((await reserve({bytes:44})).status,429);assert.equal((await reserve({})).status,200);assert.equal((await reserve({})).status,429);
 });
 test('cloud upload is exact 16-bit WAV, immutable, and cannot resurrect an expired job',async()=>{

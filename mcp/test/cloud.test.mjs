@@ -3,14 +3,7 @@ import assert from 'node:assert/strict';
 import { RenderJob, AdmissionBudget } from '../cloud-worker.mjs';
 import { designSfx } from '../../src/creation/compose.js';
 import { renderProject, encodePcmWav } from '../../src/creation/render.js';
-class Storage {
-  constructor(){this.values=new Map();}
-  async get(k){return structuredClone(this.values.get(k));}
-  async put(k,v){this.values.set(k,structuredClone(v));}
-  async setAlarm(time){this.alarm=time;}
-  async deleteAll(){this.values.clear();}
-  async transaction(fn){return fn(this);}
-}
+import { Storage } from './fake-storage.mjs';
 const setup=async()=>{
   const state={storage:new Storage()},job=new RenderJob(state),project=designSfx({type:'ui',seconds:.1}),options={sampleRate:16000,tailSeconds:0,bitDepth:16};
   const r=await job.fetch(new Request('https://job/create',{method:'POST',body:JSON.stringify({id:crypto.randomUUID(),project,options,origin:'https://test.example'})}));assert.equal(r.status,201);
@@ -34,8 +27,8 @@ test('a slow PUT cannot commit past expiry, and a simultaneous PUT is rejected',
 test('global daily admission refuses byte, job and request overflow; resets on next UTC day',async()=>{
   const state={storage:new Storage()},budget=new AdmissionBudget(state);
   const reserve=bytes=>budget.fetch(new Request('https://budget/allow',{method:'POST',body:JSON.stringify(bytes===undefined?{}:{bytes})}));
-  for(let i=0;i<3;i++)assert.equal((await reserve(32000000)).status,200);assert.equal((await reserve(32000000)).status,429);
-  await state.storage.deleteAll();for(let i=0;i<20;i++)assert.equal((await reserve(44)).status,200);assert.equal((await reserve(44)).status,429);
-  await state.storage.deleteAll();for(let i=0;i<5000;i++)assert.equal((await reserve()).status,200);assert.equal((await reserve()).status,429);
+  for(let i=0;i<62;i++)assert.equal((await reserve(32000000)).status,200);assert.equal((await reserve(32000000)).status,429);
+  await state.storage.deleteAll();for(let i=0;i<200;i++)assert.equal((await reserve(44)).status,200);assert.equal((await reserve(44)).status,429);
+  await state.storage.deleteAll();for(let i=0;i<50000;i++)assert.equal((await reserve()).status,200);assert.equal((await reserve()).status,429);
   const counter=await state.storage.get('counter');counter.day='2000-01-01';await state.storage.put('counter',counter);assert.equal((await reserve()).status,200);
 });

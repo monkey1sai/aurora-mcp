@@ -33,6 +33,21 @@ stdio 範例（路徑改成你的 fork checkout；部分宿主要求在 UI 中�
 
 HTTP 範例：先 `npm run mcp:http`，在支援 URL 型 MCP 的宿主新增 `http://127.0.0.1:8788/mcp`。這只供同一台主機上的 client 使用。公開 endpoint 必須在部署後以實際網址填入，不能把 loopback 當成遠端服務。
 
+雲端 endpoint（Cloudflare）需要購買取得的金鑰，本機 stdio／loopback 不需要。標頭形式（建議）：
+
+```json
+{
+  "mcpServers": {
+    "aurora-cloud": {
+      "url": "https://<your-worker-origin>/mcp",
+      "headers": { "Authorization": "Bearer <your-key>" }
+    }
+  }
+}
+```
+
+無法自訂標頭的宿主，改用路徑形式：`https://<your-worker-origin>/mcp/k/<your-key>`。兩者同時出現時以標頭為準。沒有金鑰回 401 `KEY_REQUIRED`，金鑰無效或已停用回 401 `KEY_INVALID`，回應都附 `purchaseUrl`（購買頁）。額度與操作見 [金鑰授權操作手冊](LICENSING.md)。
+
 官方 SDK 2 的 client 若需使用新版協定，使用 `versionNegotiation: { mode: 'auto' }`。本服務也保留 legacy stateless HTTP 相容模式。參考 [官方 SDK migration](https://ts.sdk.modelcontextprotocol.io/v2/migration/support-2026-07-28) 與 [Cloudflare remote MCP 指南](https://developers.cloudflare.com/agents/model-context-protocol/guides/remote-mcp-server/)。
 
 建議 AI 工作順序：
@@ -85,12 +100,12 @@ HTTP 範例：先 `npm run mcp:http`，在支援 URL 型 MCP 的宿主新增 `ht
 
 Node：每process一次render、watchdog預設60秒（`AURORA_RENDER_TIMEOUT_MS`可調）、可取消、worker old-generation256MB；ArrayBuffer仍由輸出／作品上限限制，這不是完整process記憶體硬上限。檔案位於`renders/mcp`，1小時到期，每分鐘清理同目錄符合UUID規則的任務檔；process關閉後沒有背景清理，下一次啟動/請求再清。總budget預設100MB包含WAV與JSON（`AURORA_ARTIFACT_BUDGET_BYTES`可調）；多process共用目錄未提供跨process鎖或嚴格總額保證。API只讀目前process建立的artifact，重啟後舊artifact id不可讀。
 
-Cloudflare：公開、匿名、無私人圖庫或OAuth。`render_audio`建立SQLite Durable Object job；瀏覽器顯式render並PUT WAV，WAV格式/長度與SHA256由server驗證，音訊內容與metrics來源仍是client，沒有證明其必定來自合成器。WAV上限32MB，超出須降低取樣率／位元深度／長度。每IP60 requests/min；AdmissionBudget全域每日（UTC）5000 requests、20 jobs、100MB預約音訊，失敗job不退回當日額度。Body讀取30秒逾時。每job1小時alarm到期刪除；UUID為未列出的公開連結，持有連結的人能取用，不適合私人素材。配額並不是整個Cloudflare帳戶的費用上限；生產發布前須確認運算模式與帳戶預算。
+Cloudflare：需購買金鑰（`Authorization: Bearer <key>` 或 `/mcp/k/<key>`），無私人圖庫或OAuth。`render_audio`建立SQLite Durable Object job；瀏覽器顯式render並PUT WAV，WAV格式/長度與SHA256由server驗證，音訊內容與metrics來源仍是client，沒有證明其必定來自合成器。WAV上限32MB，超出須降低取樣率／位元深度／長度。每IP60 requests/min；每把買家金鑰每日（UTC）500 requests、10 jobs，擁有者金鑰不受單把限制；AdmissionBudget全站每日（UTC）50000 requests（只計通過金鑰驗證的`/mcp`，`/jobs/*`不計）、200 jobs、2GB預約音訊，失敗job不退回當日額度。Body讀取30秒逾時。每job1小時alarm到期刪除；UUID為未列出的公開連結，持有連結的人能取用，不適合私人素材。配額並不是整個Cloudflare帳戶的費用上限；生產發布前須確認運算模式與帳戶預算。
 
 ## 建置與發布
 
-`tools/build-mcp-site.mjs`僅複製index/studio/LICENSE/css/src/phrases/既有capture hook；不公開.git、server、node_modules或renders。`wrangler.mcp.jsonc`使用新worker`aurora-mcp`與JOBS/BUDGET/LIMITER/ASSETS，避免覆蓋既有`aurora-synth`。
+`tools/build-mcp-site.mjs`僅複製index/studio/LICENSE/css/src/phrases/既有capture hook；不公開.git、server、node_modules或renders。`wrangler.mcp.jsonc`使用新worker`aurora-mcp`與JOBS/BUDGET/KEYS/LIMITER/ASSETS，避免覆蓋既有`aurora-synth`。
 
-本機準備：`npm ci --ignore-scripts` → `npm run test:mcp` → `npm run build` → `npm run mcp:cloud:dev`。生產命令`npm run deploy`會寫入Cloudflare及建立Durable Object migration，必須先取得具體部署授權。不要使用上游域名的舊部署命令。
+本機準備：`npm ci --ignore-scripts` → `npm run test:mcp` → `npm run build` → `npm run mcp:cloud:dev`。生產命令`npm run deploy`會寫入Cloudflare及建立Durable Object migration（含v3 `KeyStore`），必須先取得具體部署授權；部署前設定（secrets、vars、Email Routing、Resend）見 [金鑰授權操作手冊](LICENSING.md)。不要使用上游域名的舊部署命令。
 
 本 fork 尚未 push 實作或 deploy；既有網站仍是原静態合成器。完整無人值守遠端render需要可長期執行Node或另有運算後端，不能把瀏覽器協作版當成此目標完成。

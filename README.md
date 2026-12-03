@@ -11,6 +11,19 @@
 - `npm run build`：產生 `dist/`，僅包含網站資產。
 - `npm run mcp:cloud:dev`：本機 Cloudflare workerd。雲端 adapter 回報 `queued`；使用者開啟 renderUrl 後按鈕渲染及上傳，AI 再取得 WAV。**這個模式需要人工操作，不能視為無人值守雲端渲染。**
 
+**雲端 MCP 需要購買金鑰**（本機 stdio／loopback 不需要）。連線範例：
+
+- 標頭（建議）：URL `https://<your-worker-origin>/mcp`，標頭 `Authorization: Bearer <your-key>`。
+- 路徑（無法自訂標頭的宿主）：`https://<your-worker-origin>/mcp/k/<your-key>`；兩者同時出現以標頭為準。
+- 沒有金鑰回 401 `KEY_REQUIRED`，金鑰無效或已停用回 401 `KEY_INVALID`，皆附購買頁 `purchaseUrl`。
+
+| 額度（每日，UTC） | 數值 |
+|---|---|
+| 每把買家金鑰請求／渲染任務 | 500／10（擁有者金鑰不受單把限制） |
+| 全站渲染任務／音訊預留／請求 | 200／2,000,000,000 bytes／50,000 |
+
+雲端 MCP 工具數量不變（43 tools）。創作者的部署與發放操作見 [金鑰授權操作手冊](docs/mcp/LICENSING.md)。
+
 接入設定、工具覆蓋、五個變量及部署界線見 [MCP 使用與架構](docs/mcp/MCP.md)；實測結果見 [驗收記錄](docs/mcp/VERIFICATION.md)。Node 22.22.0 是本次實測版本；其他 Node 版本尚未驗收。
 
 以下保留上游合成器說明；其中上游網址與零依賴描述針對原始靜態合成器。本 fork 的 MCP server 使用固定版本 npm 依賴。
