@@ -23,6 +23,11 @@ test('extractKey accepts the header line as buyers paste it', () => {
   for (const authorization of ['Basic aur_K', 'Bearer aur_K extra', 'Bearer'])
     assert.equal(extractKey(new Request('https://h/mcp', { headers: { authorization } })).key, null, authorization);
 });
+test('extractKey handles a hostile header quickly', () => {
+  const start = performance.now();
+  extractKey(new Request('https://h/mcp', { headers: { authorization: 'authorization:'.repeat(4000) + 'x y' } }));
+  assert.ok(performance.now() - start < 50);
+});
 test('extractKey accepts a trailing slash after the path key', () => {
   assert.deepEqual(extractKey(new Request('https://h/mcp/k/aur_PATH/?x=1')), { key: 'aur_PATH', source: 'path', mcpUrl: 'https://h/mcp?x=1' });
 });

@@ -50,33 +50,26 @@ export class KeyStore {
     const local = { idFromName: String, get: () => ({ fetch: (url, init) => this.fetch(new Request(url, init)) }) };
     const env = Object.create(this.env, { KEYS: { value: local } });
     const origin = this.env.PUBLIC_ORIGIN.trim().replace(/\/+$/, '');
-    for (const [name, rec] of await unsent(storage)) {
-      if (dueAt(rec) > Date.now()) continue;
+    // A Worker run allows 50 outside requests and each order sends a mail; the rest waits for the next alarm.
+    for (const rec of (await unsent(storage)).filter(r => dueAt(r) <= Date.now()).slice(0, 20)) {
       const { orderId } = rec;
       try {
-        // A used key proves the mail arrived; replacing it would cut the buyer off.
-        if (await storage.get('usage:' + name.slice(4))) {
-          await local.get().fetch('https://keys/delivery', { method: 'POST', body: JSON.stringify({ orderId, delivery: 'sent' }) });
-          await local.get().fetch('https://keys/pending-clear', { method: 'POST', body: JSON.stringify({ id: 'delivery-' + orderId }) });
-          continue;
-        }
-        const { delivery } = await rotateAndDeliver(env, { orderId, origin, retry: true });
-        if (delivery === 'failed' && (rec.retries || 0) + 1 >= RETRY_MINUTES.length) {
-          await notifyOwner(env, { subject: 'Aurora：金鑰信多次寄送失敗', text: `訂單編號：${orderId.slice(0, 100)}\n系統已停止自動重寄。請確認寄信服務與買家 email，再到管理介面按「重寄」。` });
-        }
+        const { delivery } = await rotateAndDeliver(env, { orderId, origin, retryOf: rec.issuedAt });
+        if (delivery === 'stopped') await notifyOwner(env, { subject: 'Aurora：金鑰信多次寄送失敗', text: `訂單編號：${orderId.slice(0, 100)}\n系統已停止自動重寄。請確認寄信服務與買家 email，再到管理介面按「重寄」。` });
       } catch (err) {
         console.error('key mail retry failed: ' + String(err?.message || err).slice(0, 100));
       }
     }
-    const next = Math.min(...(await unsent(storage)).map(([, rec]) => dueAt(rec)));
+    const next = Math.min(...(await unsent(storage)).map(dueAt));
     if (Number.isFinite(next)) await storage.setAlarm(Math.max(next, Date.now() + 60000));
   }
 }
 
-const dueAt = rec => rec.issuedAt + RETRY_MINUTES[rec.retries || 0] * 60000;
-// Orders from before automatic resending have no issuedAt and are left alone.
-const unsent = async storage => [...await storage.list({ prefix: 'key:' })].filter(([, rec]) =>
-  rec.kind === 'buyer' && rec.status === 'active' && rec.delivery !== 'sent' && rec.issuedAt && (rec.retries || 0) < RETRY_MINUTES.length);
+// After the last attempt, one more check tells the owner if that mail was not confirmed either.
+const dueAt = rec => rec.issuedAt + (RETRY_MINUTES[rec.retries || 0] ?? RETRY_MINUTES[0]) * 60000;
+// Orders from before automatic resending, and orders it gave up on, have no issuedAt and are left alone.
+const unsent = async storage => [...(await storage.list({ prefix: 'key:' })).values()].filter(rec =>
+  rec.kind === 'buyer' && rec.status === 'active' && rec.delivery !== 'sent' && rec.issuedAt);
 
 async function usageFor(txn, hash) {
   const u = await txn.get('usage:' + hash);
@@ -132,13 +125,28 @@ const ROUTES = {
     return json({ created: true, key }, 201);
   },
 
-  async '/rotate'(txn, { orderId, retry }) {
+  async '/rotate'(txn, { orderId, retryOf }) {
     if (!isText(orderId)) return invalid();
     const { key, hash } = await newKey();
     const oldHash = await txn.get('order:' + orderId);
     const rec = oldHash && await txn.get('key:' + oldHash);
     if (!rec) return json({ error: 'NOT_FOUND' }, 404);
-    const next = { ...rec, status: 'active', delivery: 'pending', issuedAt: Date.now(), retries: retry ? (rec.retries || 0) + 1 : 0 };
+    if (retryOf) {
+      if (rec.status !== 'active' || rec.delivery === 'sent' || rec.issuedAt !== retryOf) return json({ error: 'CHANGED' }, 409);
+      // A used key proves the mail arrived; replacing it would cut the buyer off.
+      if (await txn.get('usage:' + oldHash)) {
+        await txn.put('key:' + oldHash, { ...rec, delivery: 'sent' });
+        for (const id of ['delivery-', 'unconfirmed-']) await txn.delete('pending:' + id + orderId);
+        return json({ error: 'IN_USE' }, 409);
+      }
+      if ((rec.retries || 0) >= RETRY_MINUTES.length) {
+        const { issuedAt, ...stopped } = rec, detail = 'automatic resending stopped';
+        await txn.put('key:' + oldHash, { ...stopped, delivery: 'failed', deliveryError: rec.deliveryError || detail });
+        await ROUTES['/pending-add'](txn, { id: 'delivery-' + orderId, reason: 'DELIVERY_FAILED', orderId, email: rec.email, detail });
+        return json({ error: 'STOPPED' }, 410);
+      }
+    }
+    const next = { ...rec, status: 'active', delivery: 'pending', issuedAt: Date.now(), retries: retryOf ? (rec.retries || 0) + 1 : 0 };
     delete next.deliveryError;
     await txn.put('key:' + hash, next);
     await txn.delete('key:' + oldHash);

@@ -24,7 +24,7 @@ async function deliver(env, { orderId, email, key, origin, replacement }) {
   };
   if (detail === undefined) {
     await attempt('delivery', { orderId, delivery: 'sent' });
-    if (replacement) await attempt('pending-clear', { id: 'delivery-' + orderId });
+    if (replacement) for (const id of ['delivery-', 'unconfirmed-']) await attempt('pending-clear', { id: id + orderId });
     return 'sent';
   }
   await attempt('delivery', { orderId, delivery: 'failed', error: detail });
@@ -50,10 +50,12 @@ export async function issueAndDeliver(env, { orderId, email, source, origin }) {
   return { created: true, delivery: await deliver(env, { orderId: id, email, key: data.key, origin }) };
 }
 
-/** `retry` marks an automatic attempt, which counts towards the key store's retry limit. */
-export async function rotateAndDeliver(env, { orderId, origin, retry = false }) {
+/** `retryOf` marks an automatic attempt for a key issued at that time; it is skipped if the order has changed since. */
+export async function rotateAndDeliver(env, { orderId, origin, retryOf }) {
   const id = typeof orderId === 'string' ? orderId.trim() : orderId;
-  const res = await call(env, 'rotate', { orderId: id, retry });
+  const res = await call(env, 'rotate', { orderId: id, retryOf });
+  if (res.status === 409) return { delivery: 'skipped' };
+  if (res.status === 410) return { delivery: 'stopped' };
   if (res.status === 404) throw new Error('ORDER_NOT_FOUND');
   const data = await readStore(res);
   return { delivery: await deliver(env, { orderId: id, email: data.email, key: data.key, origin, replacement: true }) };

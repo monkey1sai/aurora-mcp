@@ -8,6 +8,7 @@ export function buildKeyEmail({ key, endpoint, purchaseUrl, replacement = false 
   const pathUrl = `${endpoint}/k/${key}`;
   const value = `Bearer ${key}`;
   const command = `claude mcp add --transport http aurora ${endpoint} --header "Authorization: ${value}"`;
+  const remove = 'claude mcp remove aurora';
   const lines = [
     '感謝你購買 Aurora MCP！以下是你的專屬金鑰：',
     '',
@@ -17,13 +18,14 @@ export function buildKeyEmail({ key, endpoint, purchaseUrl, replacement = false 
     '設定方式一：軟體只能填網址時，直接貼上這個網址（內含金鑰，請當成密碼保管）',
     pathUrl,
     '',
-    '設定方式二：軟體可以設定標頭時，分別填入',
+    '設定方式二：軟體可以設定標頭（Header）時，分別填入',
     `網址：${endpoint}`,
     '標頭名稱：Authorization',
     `標頭的值：${value}`,
     '',
     '使用 Claude Code 時，執行這一行：',
     command,
+    ...(replacement ? [`如果之前加過，先執行：${remove}`] : []),
     '',
     '使用額度：每把金鑰每日最多 10 次渲染、500 次請求（每日重置）。',
     '渲染結果需開啟回傳的 renderUrl 才能取得音檔。',
@@ -36,8 +38,8 @@ export function buildKeyEmail({ key, endpoint, purchaseUrl, replacement = false 
 <p>感謝你購買 Aurora MCP！以下是你的專屬金鑰：</p>
 <p><code style="font-size:16px">${esc(key)}</code></p>
 ${replacement ? `<p><b>${voided}</b></p>\n` : ''}<p><b>設定方式一：</b>軟體只能填網址時，直接貼上這個網址（內含金鑰，請當成密碼保管）<br><code>${esc(pathUrl)}</code></p>
-<p><b>設定方式二：</b>軟體可以設定標頭時，分別填入<br>網址：<code>${esc(endpoint)}</code><br>標頭名稱：<code>Authorization</code><br>標頭的值：<code>${esc(value)}</code></p>
-<p>使用 Claude Code 時，執行這一行：<br><code>${esc(command)}</code></p>
+<p><b>設定方式二：</b>軟體可以設定標頭（Header）時，分別填入<br>網址：<code>${esc(endpoint)}</code><br>標頭名稱：<code>Authorization</code><br>標頭的值：<code>${esc(value)}</code></p>
+<p>使用 Claude Code 時，執行這一行：<br><code>${esc(command)}</code>${replacement ? `<br>如果之前加過，先執行：<code>${remove}</code>` : ''}</p>
 <p>使用額度：每把金鑰每日最多 10 次渲染、500 次請求（每日重置）。<br>渲染結果需開啟回傳的 renderUrl 才能取得音檔。</p>
 <p>請勿分享此金鑰；如外洩，請回覆此信，我們會為你換發新金鑰。</p>${configured(purchaseUrl) ? `\n<p>購買頁面：<a href="${esc(purchaseUrl)}">${esc(purchaseUrl)}</a></p>` : ''}
 </div>`;

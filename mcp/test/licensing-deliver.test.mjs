@@ -234,6 +234,8 @@ test('automatic resending stops after the last attempt and tells the owner once'
   // Each attempt is stamped with the simulated time, so the waits add up.
   let minutes = 0; for (const wait of RETRY_MINUTES) await later(env, minutes += wait + 1);
   const buyer = () => calls.filter((c) => c.body.to[0] === 'buyer@example.com').length;
+  assert.equal(calls.length, buyer());
+  await later(env, minutes += 6);
   assert.equal(buyer(), RETRY_MINUTES.length);
   assert.equal(calls.length - buyer(), 1);
   assert.equal(await later(env, minutes + 10000), undefined); assert.equal(buyer(), RETRY_MINUTES.length);
@@ -253,4 +255,40 @@ test('a scheduling failure does not stop the key mail', async () => {
   const env = retryEnv(); const calls = stubFetch(); console.error = () => {};
   env.KEYS.instanceFor('keys').state.storage.getAlarm = async () => { throw new Error('x'); };
   assert.deepEqual(await issueAndDeliver(env, input), { created: true, delivery: 'sent' }); assert.equal(calls.length, 1);
+});
+
+test('an order disabled, resent or delivered while the alarm is busy is not mailed again', async () => {
+  for (const [change, mails, status] of [
+    [(env, orderId) => post(env, 'status', { orderId, status: 'disabled' }), 0, 'disabled'],
+    [(env, orderId) => post(env, 'delivery', { orderId, delivery: 'sent' }), 0, 'active'],
+    [(env, orderId) => rotateAndDeliver(env, { orderId, origin: input.origin }), 1, 'active'],
+  ]) {
+    const env = retryEnv(); stubFetch(500);
+    await issueAndDeliver(env, input); await issueAndDeliver(env, { ...input, orderId: 'ord-2', email: 'second@example.com' });
+    const sent = []; let other;
+    globalThis.fetch = async (_url, init) => {
+      const to = JSON.parse(init.body).to[0]; sent.push(to);
+      // The alarm goes by key hash, so either order may come first; change the one still waiting.
+      if (!other) { other = to === input.email ? ['ord-2', 'second@example.com'] : [input.orderId, input.email]; await change(env, other[0]); }
+      return new Response('{}');
+    };
+    await later(env, 6);
+    assert.equal(sent.filter((t) => t === other[1]).length, mails);
+    assert.equal((await list(env)).keys.find((k) => k.orderId === other[0]).status, status);
+  }
+});
+
+test('a last attempt that was cut off still reaches the owner', async () => {
+  const env = retryEnv(); stubFetch(500);
+  await issueAndDeliver(env, input);
+  for (const rec of env.KEYS.instanceFor('keys').state.storage.values.values()) if (rec?.orderId && rec.kind) { rec.retries = RETRY_MINUTES.length; rec.delivery = 'pending'; }
+  const calls = stubFetch(); await later(env, 6);
+  assert.deepEqual(calls.map((c) => c.body.to[0]), ['o@example.com']);
+  await later(env, 600); assert.equal(calls.length, 1);
+});
+
+test('a replacement mail explains how to replace the old connection', () => {
+  const mail = buildKeyEmail({ key: 'aur_x', endpoint: 'https://a/mcp', replacement: true });
+  for (const part of [mail.text, mail.html]) { assert.match(part, /已經失效/); assert.match(part, /claude mcp remove aurora/); }
+  assert.ok(!buildKeyEmail({ key: 'aur_x', endpoint: 'https://a/mcp' }).text.includes('已經失效'));
 });
