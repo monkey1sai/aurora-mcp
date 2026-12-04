@@ -89,12 +89,60 @@ test('work continues through waitUntil when the sender disconnects', () => withM
   assert.equal((await list(env)).keys[0].delivery, 'sent');
 }));
 
-test('refunds and other products are acknowledged but never issue a key', () => withMail(async (sent) => {
+test('other products and unknown events are acknowledged without effect', () => withMail(async (sent) => {
   const env = makeEnv();
-  assert.equal((await post(env, order({}, 'refund'))).status, 200);
-  assert.equal((await post(env, order({ productId: 'another' }))).status, 200);
+  for (const body of [order({ productId: 'another' }), order({}, 'shipped'), order({ productId: 'another' }, 'refund')]) assert.equal((await post(env, body)).status, 200);
   const { keys, pending } = await list(env);
   assert.equal(keys.length + pending.length + sent.length, 0);
+}));
+
+test('a refund disables the key and tells the owner once', () => withMail(async (sent) => {
+  const env = makeEnv(); await post(env, order()); await post(env, order({ id: 'other-order' }));
+  const key = sent[0].text.match(/aur_[A-Za-z0-9_-]+/)[0];
+  const use = async () => (await worker.fetch(new Request('https://aurora.example/mcp', { method: 'POST', headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json', accept: 'application/json, text/event-stream' }, body: '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' }), env)).status;
+  assert.notEqual(await use(), 401);
+  assert.equal((await post(env, order({}, 'refund'), { signature: 'bad' })).status, 401); assert.notEqual(await use(), 401);
+  sent.length = 0; await env.KEYS.get('keys').fetch('https://keys/pending-clear', { method: 'POST', body: JSON.stringify({ id: (await list(env)).pending[0].id }) });
+  // A repeated refund or payment notice changes nothing more.
+  for (const event of ['refund', 'refund', 'paid']) assert.equal((await post(env, order({}, event))).status, 200);
+  assert.equal(await use(), 401);
+  assert.deepEqual(sent.map((m) => m.to[0]), ['owner@example.com']); assert.match(sent[0].subject, /已退款/);
+  const { keys, pending } = await list(env);
+  assert.equal(pending.length, 0);
+  assert.deepEqual(Object.fromEntries(keys.map((k) => [k.orderId, k.status])), { [order().data.id]: 'disabled', 'other-order': 'active' });
+}));
+
+test('a refund before the key mail arrived drops the resend reminder', () => withMail(async () => {
+  const env = makeEnv(); await post(env, order()); assert.equal((await list(env)).pending.length, 1);
+  await post(env, order({}, 'refund'));
+  const { keys, pending } = await list(env); assert.equal(keys[0].status, 'disabled'); assert.equal(pending.length, 0);
+}, 500));
+
+test('a payment notice that arrives after the refund does not issue a key', () => withMail(async (sent) => {
+  const env = makeEnv();
+  for (const event of ['refund', 'refund', 'paid', 'paid']) assert.equal((await post(env, order({}, event))).status, 200);
+  const { keys, pending } = await list(env);
+  assert.deepEqual(keys.map((k) => k.status), ['disabled']); assert.deepEqual(pending.map((p) => p.reason), ['REFUND_NO_KEY']);
+  assert.deepEqual(sent.map((m) => m.to[0]), ['owner@example.com']); assert.match(sent[0].subject, /找不到/);
+}));
+
+test('a refund leaves no reminder that would lead to a new key', () => withMail(async () => {
+  // Refunded while the key mail is on its way and then fails.
+  const env = makeEnv(); let first = true;
+  globalThis.fetch = async () => { if (first) { first = false; await post(env, order({}, 'refund')); } return new Response('{}', { status: 500 }); };
+  await post(env, order());
+  // Refunded with the mail never confirmed, then the payment notice is repeated.
+  const call = (route, body) => env.KEYS.get('keys').fetch('https://keys/' + route, { method: 'POST', body: JSON.stringify(body) });
+  await call('issue', { orderId: 'cut-off', email: 'b@example.com', source: 'webhook' });
+  for (const event of ['refund', 'paid']) await post(env, order({ id: 'cut-off' }, event));
+  const { keys, pending } = await list(env);
+  assert.deepEqual(keys.map((k) => k.status), ['disabled', 'disabled']); assert.deepEqual(pending, []);
+}));
+
+test('a refund that could not be handled can be retried and is reported', () => withMail(async (sent) => {
+  assert.equal((await post(makeEnv(), order({ id: '' }, 'refund'))).status, 200); assert.equal(sent.length, 1);
+  const down = makeEnv({ KEYS: { idFromName: (n) => n, get: () => ({ fetch: async () => new Response('x', { status: 500 }) }) } });
+  assert.equal((await post(down, order({}, 'refund'))).status, 500); assert.match(sent[1].text, /按「停用」/);
 }));
 
 test('an order without a usable id or email goes to pending and notifies the owner', () => withMail(async (sent) => {

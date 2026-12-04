@@ -15,7 +15,7 @@ async function deliver(env, { orderId, email, key, origin, replacement }) {
     detail = note(err);
   }
   // Bookkeeping failures never change the outcome and each step is independent.
-  // Resolves to false only when a newer key has replaced this one, so this mail says nothing about the order.
+  // Resolves to false only when the key has been replaced or disabled, so nothing more needs to be done about this mail.
   const attempt = async (route, payload) => {
     try {
       const res = await call(env, route, payload);
