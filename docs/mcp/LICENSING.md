@@ -25,7 +25,7 @@
 行為：
 
 - `event` 為 `paid` 且 `productId` 等於 `PORTALY_PRODUCT_ID` 才發金鑰；其他商品回 200 但不動作。
-- `event` 為 `refund` 時，自動停用該訂單的金鑰並通知 `OWNER_EMAIL`；誤停可在管理頁按「啟用」（按「重寄」也會重新啟用）。找不到金鑰時進「待處理」（`REFUND_NO_KEY`）；停用失敗回 500 並進「待處理」（`REFUND_FAILED`），這時請手動按「停用」。只有 Portaly 送出退款通知才會觸發；你自己私下退款給買家時，請手動停用。
+- `event` 為 `refund` 時，自動停用該訂單的金鑰並通知 `OWNER_EMAIL`；誤停可在管理頁按「啟用」（按「重寄」也會重新啟用）。這筆訂單還沒有金鑰時，會留下一筆已停用的記錄，之後不會再自動發，並進「待處理」（`REFUND_NO_KEY`）；停用失敗回 500 並進「待處理」（`REFUND_FAILED`），這時請手動按「停用」。只有 Portaly 送出退款通知才會觸發；你自己私下退款給買家時，請手動停用。
 - `PORTALY_WEBHOOK_SECRET`、`PORTALY_PRODUCT_ID`、`PUBLIC_ORIGIN` 任一未設定回 503；簽章不符回 401。
 - 缺訂單編號或 email 進「待處理」（`WEBHOOK_INVALID_ORDER`）；建立金鑰失敗回 500 並進「待處理」（`ISSUE_FAILED`）。兩者都會通知 `OWNER_EMAIL`。補救：先查金鑰清單，已有該訂單就按「重寄」，沒有才用 CSV 補發（CSV 會略過已存在的訂單）。
 - 簽章不符時進「待處理」（`WEBHOOK_SIGNATURE_REJECTED`）並通知一次；該項未清除前，當天不再重複。
@@ -136,7 +136,7 @@ npx wrangler@4.133.0 secret put RESEND_API_KEY --config wrangler.mcp.jsonc
 
 ### 每天
 
-打開管理頁看「待處理」，也看金鑰清單有沒有寄送狀態停在 `pending` 的訂單（超過一天仍未寄出就按「重寄」）。每一項要不是用 CSV 補發、改 Email 後重寄，就是確認無需處理後清除。
+打開管理頁看「待處理」，也看金鑰清單有沒有寄送狀態停在 `pending` 的訂單（超過一天仍未寄出就按「重寄」；已停用的訂單不要按，重寄會重新啟用）。每一項要不是用 CSV 補發、改 Email 後重寄，就是確認無需處理後清除。
 
 ### CSV 匯入補發（Webhook 漏單時使用）
 

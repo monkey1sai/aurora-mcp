@@ -118,10 +118,29 @@ test('a refund before the key mail arrived drops the resend reminder', () => wit
   const { keys, pending } = await list(env); assert.equal(keys[0].status, 'disabled'); assert.equal(pending.length, 0);
 }, 500));
 
-test('a refund without a key is listed once, and a failed one can be retried', () => withMail(async (sent) => {
+test('a payment notice that arrives after the refund does not issue a key', () => withMail(async (sent) => {
   const env = makeEnv();
-  for (let i = 0; i < 2; i++) assert.equal((await post(env, order({}, 'refund'))).status, 200);
-  assert.deepEqual((await list(env)).pending.map((p) => p.reason), ['REFUND_NO_KEY']); assert.equal(sent.length, 1);
+  for (const event of ['refund', 'refund', 'paid', 'paid']) assert.equal((await post(env, order({}, event))).status, 200);
+  const { keys, pending } = await list(env);
+  assert.deepEqual(keys.map((k) => k.status), ['disabled']); assert.deepEqual(pending.map((p) => p.reason), ['REFUND_NO_KEY']);
+  assert.deepEqual(sent.map((m) => m.to[0]), ['owner@example.com']); assert.match(sent[0].subject, /找不到/);
+}));
+
+test('a refund leaves no reminder that would lead to a new key', () => withMail(async () => {
+  // Refunded while the key mail is on its way and then fails.
+  const env = makeEnv(); let first = true;
+  globalThis.fetch = async () => { if (first) { first = false; await post(env, order({}, 'refund')); } return new Response('{}', { status: 500 }); };
+  await post(env, order());
+  // Refunded with the mail never confirmed, then the payment notice is repeated.
+  const call = (route, body) => env.KEYS.get('keys').fetch('https://keys/' + route, { method: 'POST', body: JSON.stringify(body) });
+  await call('issue', { orderId: 'cut-off', email: 'b@example.com', source: 'webhook' });
+  for (const event of ['refund', 'paid']) await post(env, order({ id: 'cut-off' }, event));
+  const { keys, pending } = await list(env);
+  assert.deepEqual(keys.map((k) => k.status), ['disabled', 'disabled']); assert.deepEqual(pending, []);
+}));
+
+test('a refund that could not be handled can be retried and is reported', () => withMail(async (sent) => {
+  assert.equal((await post(makeEnv(), order({ id: '' }, 'refund'))).status, 200); assert.equal(sent.length, 1);
   const down = makeEnv({ KEYS: { idFromName: (n) => n, get: () => ({ fetch: async () => new Response('x', { status: 500 }) }) } });
   assert.equal((await post(down, order({}, 'refund'))).status, 500); assert.match(sent[1].text, /按「停用」/);
 }));

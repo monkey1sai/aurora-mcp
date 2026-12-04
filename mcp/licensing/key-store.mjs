@@ -117,7 +117,10 @@ const ROUTES = {
     if (!isText(orderId) || !e || !SOURCES.has(source)) return invalid();
     const { key, hash } = await newKey();
     const existing = await txn.get('order:' + orderId);
-    if (existing) return json({ created: false, delivery: (await txn.get('key:' + existing))?.delivery });
+    if (existing) {
+      const rec = await txn.get('key:' + existing);
+      return json({ created: false, delivery: rec?.status === 'disabled' ? 'disabled' : rec?.delivery });
+    }
     await txn.put('key:' + hash, {
       kind: 'buyer', orderId, email: e, status: 'active', source, delivery: 'pending', createdAt: new Date().toISOString(), issuedAt: Date.now(),
     });
@@ -165,13 +168,22 @@ const ROUTES = {
   },
 
   // Also drops the order's resend reminders: following one would give a refunded buyer a working key.
-  async '/refund'(txn, { orderId }) {
+  async '/refund'(txn, { orderId, email }) {
     if (!isText(orderId)) return invalid();
+    const unused = await newKey();
     const hash = await txn.get('order:' + orderId), rec = hash && await txn.get('key:' + hash);
-    if (!rec) return json({ error: 'NOT_FOUND' }, 404);
+    if (!rec) {
+      // A disabled record with a key nobody has keeps a late payment notice or a CSV import from issuing one.
+      await txn.put('key:' + unused.hash, {
+        kind: 'buyer', orderId, email: validEmail(email) || '', status: 'disabled', source: 'webhook', delivery: 'pending', createdAt: new Date().toISOString(), issuedAt: Date.now(),
+      });
+      await txn.put('order:' + orderId, unused.hash);
+      await ROUTES['/pending-add'](txn, { id: 'refund-' + orderId, reason: 'REFUND_NO_KEY', orderId, email, detail: 'refunded order had no key' });
+      return json({ changed: true, hadKey: false });
+    }
     for (const id of ['delivery-', 'unconfirmed-']) await txn.delete('pending:' + id + orderId);
     await txn.put('key:' + hash, { ...rec, status: 'disabled' });
-    return json({ changed: rec.status !== 'disabled' });
+    return json({ changed: rec.status !== 'disabled', hadKey: true });
   },
 
   // `hash` names the mailed key; a result for a key that has since been replaced is refused.
@@ -183,6 +195,8 @@ const ROUTES = {
     const next = { ...rec, delivery };
     if (delivery === 'failed' && typeof error === 'string') next.deliveryError = error.slice(0, 300); else delete next.deliveryError;
     await txn.put('key:' + hash, next);
+    // No resend reminder for a disabled order.
+    if (delivery === 'failed' && rec.status === 'disabled') return json({ error: 'DISABLED' }, 409);
     return json({ ok: true });
   },
 

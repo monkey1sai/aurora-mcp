@@ -44,19 +44,19 @@ async function report(env, reason, { id, orderId = '', email, detail, advice }) 
   });
 }
 
-async function refund(env, orderId) {
-  const order = `訂單編號：${orderId.slice(0, 100) || '（無）'}`;
+async function refund(env, orderId, email) {
   try {
-    const res = await env.KEYS.get(env.KEYS.idFromName('keys')).fetch('https://keys/refund', { method: 'POST', body: JSON.stringify({ orderId }) });
-    if (res.status === 400 || res.status === 404) {
-      await report(env, 'REFUND_NO_KEY', { id: 'refund-' + orderId, orderId, detail: 'refunded order has no key', advice: '這筆退款訂單沒有對應的金鑰。請到管理介面確認買家沒有其他金鑰，沒有就清除這個待處理項目。' });
-      return json({ status: 'pending' });
-    }
+    const res = await env.KEYS.get(env.KEYS.idFromName('keys')).fetch('https://keys/refund', { method: 'POST', body: JSON.stringify({ orderId, email }) });
     if (!res.ok) throw new Error('HTTP ' + res.status);
-    if ((await res.json()).changed) await notifyOwner(env, { subject: 'Aurora：訂單已退款，金鑰已停用', text: `${order}\n買家的金鑰已經不能使用。如果是誤停，請到管理介面按「啟用」。` });
+    const { changed, hadKey } = await res.json();
+    if (changed) await notifyOwner(env, {
+      subject: hadKey ? 'Aurora：訂單已退款，金鑰已停用' : 'Aurora：訂單已退款，但找不到它的金鑰',
+      text: `訂單編號：${orderId.slice(0, 100)}\n` + (hadKey ? '買家的金鑰已經不能使用。如果是誤停，請到管理介面按「啟用」。'
+        : '這筆訂單之後也不會自動發金鑰。如果曾用其他訂單編號補發給這位買家，請到管理介面停用那一把，再清除待處理項目。'),
+    });
     return json({ status: 'disabled' });
   } catch (err) {
-    await report(env, 'REFUND_FAILED', { orderId, detail: String(err?.message || err).slice(0, 100), advice: '訂單已退款，但金鑰沒有停用成功。請到管理介面的金鑰清單找這筆訂單，按「停用」。' });
+    await report(env, 'REFUND_FAILED', { orderId, email, detail: String(err?.message || err).slice(0, 100), advice: '訂單已退款，但金鑰沒有停用成功。請到管理介面的金鑰清單找這筆訂單，按「停用」。' });
     return json({ error: 'REFUND_FAILED' }, 500);
   }
 }
@@ -89,9 +89,8 @@ export async function handleWebhook(bytes, headers, env) {
   const ours = text(data.productId) === env.PORTALY_PRODUCT_ID.trim();
   console.log(`portaly webhook accepted: event=${text(body?.event).slice(0, 20)} productMatches=${ours}`);
   if (!ours || !['paid', 'refund'].includes(body?.event)) return json({ status: 'ignored' });
-  const orderId = text(data.id);
-  if (body.event === 'refund') return refund(env, orderId);
-  const email = normalizeEmail(text(data.customerData?.email));
+  const orderId = text(data.id), email = normalizeEmail(text(data.customerData?.email));
+  if (body.event === 'refund' && orderId) return refund(env, orderId, email);
   if (!orderId || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     await report(env, 'WEBHOOK_INVALID_ORDER', { orderId, email, detail: 'order id or buyer email missing' });
     return json({ status: 'pending' });
