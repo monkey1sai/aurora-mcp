@@ -11,6 +11,6 @@
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RenderJob"] }, {"tag":"v2", "new_sqlite_classes":["AdmissionBudget"]}, {"tag":"v3", "new_sqlite_classes":["KeyStore"]}],
   // OWNER_EMAIL is personal and this repo is public: set it in the Cloudflare dashboard. keep_vars stops a deploy from removing it.
   "keep_vars": true,
-  "vars": { "PURCHASE_URL": "https://portaly.cc/monkey1sai/product/M0A4c1Oa2ilfcvgS1h0u", "MAIL_FROM": "Aurora <keys@jackshappybot.com>", "ORDER_SENDER": "set-before-deploy", "PUBLIC_ORIGIN": "https://aurora-mcp.xshiujj.workers.dev", "PORTALY_PRODUCT_ID": "M0A4c1Oa2ilfcvgS1h0u" },
+  "vars": { "PURCHASE_URL": "https://portaly.cc/monkey1sai/product/M0A4c1Oa2ilfcvgS1h0u", "MAIL_FROM": "Aurora <keys@jackshappybot.com>", "ORDER_SENDER": "set-before-deploy", "PUBLIC_ORIGIN": "https://aurora.jackshappybot.com", "PORTALY_PRODUCT_ID": "M0A4c1Oa2ilfcvgS1h0u" },
   "ratelimits": [{ "name": "LIMITER", "namespace_id": "1001", "simple": { "limit": 60, "period": 60 } }]
 }
