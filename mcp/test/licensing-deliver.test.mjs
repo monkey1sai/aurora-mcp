@@ -224,7 +224,7 @@ test('a key that is already in use is never replaced', async () => {
   await post(env, 'verify', { hash });
   const calls = stubFetch(); await later(env, 6);
   assert.equal(calls.length, 0); assert.equal((await post(env, 'verify', { hash })).status, 200);
-  const l = await list(env); assert.equal(l.keys[0].delivery, 'sent'); assert.equal(l.pending.length, 0);
+  const l = await list(env); assert.equal(l.keys[0].delivery, 'sent'); assert.equal(l.pending.length, 0); assert.equal(l.keys[0].deliveryError, undefined);
 });
 
 test('automatic resending stops after the last attempt and tells the owner once', async () => {
@@ -262,6 +262,8 @@ test('an order disabled, resent or delivered while the alarm is busy is not mail
     [(env, orderId) => post(env, 'status', { orderId, status: 'disabled' }), 0, 'disabled'],
     [(env, orderId) => post(env, 'delivery', { orderId, delivery: 'sent' }), 0, 'active'],
     [(env, orderId) => rotateAndDeliver(env, { orderId, origin: input.origin }), 1, 'active'],
+    // Resent, with that mail still on its way.
+    [(env, orderId) => post(env, 'rotate', { orderId }), 0, 'active'],
   ]) {
     const env = retryEnv(); stubFetch(500);
     await issueAndDeliver(env, input); await issueAndDeliver(env, { ...input, orderId: 'ord-2', email: 'second@example.com' });
@@ -291,4 +293,27 @@ test('a replacement mail explains how to replace the old connection', () => {
   const mail = buildKeyEmail({ key: 'aur_x', endpoint: 'https://a/mcp', replacement: true });
   for (const part of [mail.text, mail.html]) { assert.match(part, /已經失效/); assert.match(part, /claude mcp remove aurora/); }
   assert.ok(!buildKeyEmail({ key: 'aur_x', endpoint: 'https://a/mcp' }).text.includes('已經失效'));
+});
+
+test('a late result for a replaced key does not change the order', async () => {
+  for (const [late, newer] of [[200, 500], [500, 200]]) {
+    const env = retryEnv(); let first = true;
+    globalThis.fetch = async () => {
+      if (!first) return new Response('{}', { status: newer });
+      first = false; await rotateAndDeliver(env, { orderId: input.orderId, origin: input.origin });
+      return new Response('{}', { status: late });
+    };
+    await issueAndDeliver(env, input);
+    const l = await list(env);
+    assert.equal(l.keys[0].delivery, newer === 200 ? 'sent' : 'failed'); assert.equal(l.pending.length, newer === 200 ? 0 : 1);
+  }
+});
+
+test('enabling an order again schedules its unsent key mail', async () => {
+  const env = retryEnv(); stubFetch(500); await issueAndDeliver(env, input);
+  await post(env, 'status', { orderId: input.orderId, status: 'disabled' });
+  assert.equal(await later(env, 6), undefined);
+  await post(env, 'status', { orderId: input.orderId, status: 'active' });
+  assert.ok(env.KEYS.instanceFor('keys').state.storage.alarm > Date.now());
+  const calls = stubFetch(); await later(env, 6); assert.equal(calls.length, 1);
 });

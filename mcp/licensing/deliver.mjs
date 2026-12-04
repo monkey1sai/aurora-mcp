@@ -1,5 +1,6 @@
 // Issue/rotate a buyer key and mail it, recording delivery state. Never throws on mail failure.
 import { buildKeyEmail, sendMail } from './mailer.mjs';
+import { hashKey } from './keys.mjs';
 
 const store = (env) => env.KEYS.get(env.KEYS.idFromName('keys'));
 const call = (env, route, body) => store(env).fetch('https://keys/' + route, { method: 'POST', body: JSON.stringify(body) });
@@ -14,21 +15,25 @@ async function deliver(env, { orderId, email, key, origin, replacement }) {
     detail = note(err);
   }
   // Bookkeeping failures never change the outcome and each step is independent.
+  // Resolves to false only when a newer key has replaced this one, so this mail says nothing about the order.
   const attempt = async (route, payload) => {
     try {
       const res = await call(env, route, payload);
+      if (res.status === 409) return false;
       if (!res.ok) throw new Error('HTTP ' + res.status);
     } catch (err) {
       console.error('delivery bookkeeping failed: ' + note(err));
     }
+    return true;
   };
+  const hash = await hashKey(key);
   if (detail === undefined) {
-    await attempt('delivery', { orderId, delivery: 'sent' });
-    if (replacement) for (const id of ['delivery-', 'unconfirmed-']) await attempt('pending-clear', { id: id + orderId });
+    const current = await attempt('delivery', { orderId, hash, delivery: 'sent' });
+    if (current && replacement) for (const id of ['delivery-', 'unconfirmed-']) await attempt('pending-clear', { id: id + orderId });
     return 'sent';
   }
-  await attempt('delivery', { orderId, delivery: 'failed', error: detail });
-  await attempt('pending-add', { id: 'delivery-' + orderId, reason: 'DELIVERY_FAILED', orderId, email, detail });
+  const current = await attempt('delivery', { orderId, hash, delivery: 'failed', error: detail });
+  if (current) await attempt('pending-add', { id: 'delivery-' + orderId, reason: 'DELIVERY_FAILED', orderId, email, detail });
   return 'failed';
 }
 

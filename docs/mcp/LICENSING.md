@@ -163,7 +163,7 @@ npx wrangler@4.133.0 secret put RESEND_API_KEY --config wrangler.mcp.jsonc
 
 ### 寄送失敗
 
-清單中寄送狀態為 failed，或待處理出現 `DELIVERY_FAILED`：系統會在 5 分鐘、30 分鐘、2 小時、6 小時、12 小時後自動換發新金鑰並重寄；買家已經在用的金鑰不會被換掉。全部失敗才會再通知你，這時先確認 Resend 設定與寄件網域，再按「重寄」。需要設定 `PUBLIC_ORIGIN`；上線這項功能之前的訂單不會自動重寄。
+清單中寄送狀態為 failed，或待處理出現 `DELIVERY_FAILED`：系統會在 5 分鐘、30 分鐘、2 小時、6 小時、12 小時後自動換發新金鑰並重寄；買家已經在用的金鑰不會被換掉。全部失敗才會再通知你（通知也走 Resend，Resend 整個失效時收不到，請看管理頁的待處理），這時先確認 Resend 設定與寄件網域，再按「重寄」。需要設定 `PUBLIC_ORIGIN`；上線這項功能之前的訂單不會自動重寄。
 
 ## 疑難排解
 

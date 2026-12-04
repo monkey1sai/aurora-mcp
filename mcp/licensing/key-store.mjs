@@ -28,8 +28,8 @@ export class KeyStore {
     const route = new URL(request.url).pathname, handler = ROUTES[route];
     if (!handler) return json({ error: 'NOT_FOUND' }, 404);
     const res = await this.state.storage.transaction(txn => handler(txn, body));
-    // A new key is about to be mailed: check later that the mail really went out.
-    if (res.ok && (route === '/rotate' || res.status === 201 && route === '/issue')) await this.wake(Date.now() + RETRY_MINUTES[0] * 60000);
+    // A new key is about to be mailed, or an unsent order is active again: check later that the mail really went out.
+    if (res.ok && (route === '/rotate' || res.status === 201 && route === '/issue' || route === '/status' && body.status === 'active')) await this.wake(Date.now() + RETRY_MINUTES[0] * 60000);
     return res;
   }
 
@@ -135,7 +135,8 @@ const ROUTES = {
       if (rec.status !== 'active' || rec.delivery === 'sent' || rec.issuedAt !== retryOf) return json({ error: 'CHANGED' }, 409);
       // A used key proves the mail arrived; replacing it would cut the buyer off.
       if (await txn.get('usage:' + oldHash)) {
-        await txn.put('key:' + oldHash, { ...rec, delivery: 'sent' });
+        const { deliveryError, ...used } = rec;
+        await txn.put('key:' + oldHash, { ...used, delivery: 'sent' });
         for (const id of ['delivery-', 'unconfirmed-']) await txn.delete('pending:' + id + orderId);
         return json({ error: 'IN_USE' }, 409);
       }
@@ -163,10 +164,12 @@ const ROUTES = {
     return json({ ok: true });
   },
 
-  async '/delivery'(txn, { orderId, delivery, error }) {
+  // `hash` names the mailed key; a result for a key that has since been replaced is refused.
+  async '/delivery'(txn, { orderId, hash: mailed, delivery, error }) {
     if (!isText(orderId) || !DELIVERIES.has(delivery)) return invalid();
     const hash = await txn.get('order:' + orderId), rec = hash && await txn.get('key:' + hash);
     if (!rec) return json({ error: 'NOT_FOUND' }, 404);
+    if (mailed && mailed !== hash) return json({ error: 'REPLACED' }, 409);
     const next = { ...rec, delivery };
     if (delivery === 'failed' && typeof error === 'string') next.deliveryError = error.slice(0, 300); else delete next.deliveryError;
     await txn.put('key:' + hash, next);
