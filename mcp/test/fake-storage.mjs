@@ -10,6 +10,7 @@ export class Storage {
     return out;
   }
   async setAlarm(time){this.alarm=time;}
+  async getAlarm(){return this.alarm??null;}
   async deleteAll(){this.values.clear();}
   async transaction(fn){return fn(this);}
 }

@@ -181,7 +181,7 @@ export async function handleInboundEmail(message, env, { parse }) {
       await notifyOwner(env, {
         subject: 'Aurora：訂單金鑰已建立但寄送失敗',
         text: `訂單編號：${clip(orderId, 100)}
-金鑰已建立，但寄給買家的信件失敗。請至管理介面的待處理清單重新寄送。`,
+金鑰已建立，但寄給買家的信件失敗。系統會自動重寄；多次失敗才需要你處理，屆時會再通知。`,
       });
       return 'issued-undelivered';
     }

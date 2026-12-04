@@ -5,8 +5,8 @@ const store = (env) => env.KEYS.get(env.KEYS.idFromName('keys'));
 const call = (env, route, body) => store(env).fetch('https://keys/' + route, { method: 'POST', body: JSON.stringify(body) });
 const note = (err) => String((err && err.message) || err).slice(0, 100);
 
-async function deliver(env, { orderId, email, key, origin }) {
-  const mail = buildKeyEmail({ key, endpoint: origin + '/mcp', purchaseUrl: env.PURCHASE_URL });
+async function deliver(env, { orderId, email, key, origin, replacement }) {
+  const mail = buildKeyEmail({ key, endpoint: origin + '/mcp', purchaseUrl: env.PURCHASE_URL, replacement });
   let detail;
   try {
     await sendMail(env, { to: email, ...mail });
@@ -24,10 +24,11 @@ async function deliver(env, { orderId, email, key, origin }) {
   };
   if (detail === undefined) {
     await attempt('delivery', { orderId, delivery: 'sent' });
+    if (replacement) await attempt('pending-clear', { id: 'delivery-' + orderId });
     return 'sent';
   }
   await attempt('delivery', { orderId, delivery: 'failed', error: detail });
-  await attempt('pending-add', { reason: 'DELIVERY_FAILED', orderId, email, detail });
+  await attempt('pending-add', { id: 'delivery-' + orderId, reason: 'DELIVERY_FAILED', orderId, email, detail });
   return 'failed';
 }
 
@@ -49,10 +50,11 @@ export async function issueAndDeliver(env, { orderId, email, source, origin }) {
   return { created: true, delivery: await deliver(env, { orderId: id, email, key: data.key, origin }) };
 }
 
-export async function rotateAndDeliver(env, { orderId, origin }) {
+/** `retry` marks an automatic attempt, which counts towards the key store's retry limit. */
+export async function rotateAndDeliver(env, { orderId, origin, retry = false }) {
   const id = typeof orderId === 'string' ? orderId.trim() : orderId;
-  const res = await call(env, 'rotate', { orderId: id });
+  const res = await call(env, 'rotate', { orderId: id, retry });
   if (res.status === 404) throw new Error('ORDER_NOT_FOUND');
   const data = await readStore(res);
-  return { delivery: await deliver(env, { orderId: id, email: data.email, key: data.key, origin }) };
+  return { delivery: await deliver(env, { orderId: id, email: data.email, key: data.key, origin, replacement: true }) };
 }

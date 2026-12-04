@@ -20,8 +20,9 @@ export function extractKey(request) {
   const pathMatch = PATH_KEY.exec(url.pathname);
   if (pathMatch) url.pathname = '/mcp';
   const mcpUrl = url.toString();
-  const bearer = /^Bearer\s+(\S+)$/i.exec(request.headers.get('authorization') || '');
-  if (bearer) return { key: bearer[1], source: 'header', mcpUrl };
+  // Buyers paste "Authorization: Bearer <key>" or the bare key into a value field, sometimes one that adds "Bearer" itself.
+  const header = /^(?:(?:authorization:\s*|bearer\s+)+(\S+)|(aur_\S+))$/i.exec((request.headers.get('authorization') || '').trim());
+  if (header) return { key: header[1] || header[2], source: 'header', mcpUrl };
   if (pathMatch) return { key: pathMatch[1], source: 'path', mcpUrl };
   return { key: null, source: null, mcpUrl };
 }

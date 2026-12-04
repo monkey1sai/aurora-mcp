@@ -28,14 +28,14 @@
 - `PORTALY_WEBHOOK_SECRET`、`PORTALY_PRODUCT_ID`、`PUBLIC_ORIGIN` 任一未設定回 503；簽章不符回 401。
 - 缺訂單編號或 email 進「待處理」（`WEBHOOK_INVALID_ORDER`）；建立金鑰失敗回 500 並進「待處理」（`ISSUE_FAILED`）。兩者都會通知 `OWNER_EMAIL`。補救：先查金鑰清單，已有該訂單就按「重寄」，沒有才用 CSV 補發（CSV 會略過已存在的訂單）。
 - 簽章不符時進「待處理」（`WEBHOOK_SIGNATURE_REJECTED`）並通知一次；該項未清除前，當天不再重複。
-- 金鑰已建立但寄信未確認，而 Portaly 又重送時，進「待處理」（`DELIVERY_UNCONFIRMED`）；清單仍顯示 `pending` 就按「重寄」。
-- Portaly 官方文件沒有寫明 `X-Portaly-Signature` 的算法；由真實訂單確認為 `JSON.stringify(data)` 的 HMAC-SHA256（hex）。該訂單的 key 可能本來就已排序，所以也可能是簽 key 排序後的 JSON；日後出現簽章拒絕時先試排序版本。若算法不符，訂單會被拒絕並出現 `WEBHOOK_SIGNATURE_REJECTED`。排查時用 `npx wrangler@4.133.0 tail aurora-mcp` 觀看，不需啟用 Workers Logs。
+- 金鑰已建立但寄信未確認，而 Portaly 又重送時，進「待處理」（`DELIVERY_UNCONFIRMED`）；系統會自動重寄，隔天仍顯示 `pending` 才按「重寄」。
+- Portaly 官方文件沒有寫明 `X-Portaly-Signature` 的算法；由真實訂單確認為 `JSON.stringify(data)` 的 HMAC-SHA256（hex）。該訂單的 key 可能本來就已排序，所以也可能是簽 key 排序後的 JSON；兩種寫法都接受。若算法仍不符，訂單會被拒絕並出現 `WEBHOOK_SIGNATURE_REJECTED`。排查時用 `npx wrangler@4.133.0 tail aurora-mcp` 觀看，不需啟用 Workers Logs。
 
 ## 金鑰如何使用
 
 買家有兩種傳遞方式，兩者同時存在時以標頭為準：
 
-- 建議：`Authorization: Bearer <your-key>`
+- 可設定標頭的用戶端：`Authorization: Bearer <your-key>`
 - 備用（用戶端無法自訂標頭時）：把金鑰放進網址路徑，`https://<your-worker-origin>/mcp/k/<your-key>`
 
 沒有帶金鑰回 HTTP 401，錯誤碼 `KEY_REQUIRED`；金鑰不存在或已停用回 401 `KEY_INVALID`。兩者回應在 `PURCHASE_URL` 已設定為真值時包含 `purchaseUrl`；仍是佔位值時省略。路徑形式的金鑰會出現在用戶端設定與可能的代理日誌中，能用標頭就用標頭。網址尾端可有一個多餘的 `/`（`/mcp/k/<key>/`）。
@@ -135,7 +135,7 @@ npx wrangler@4.133.0 secret put RESEND_API_KEY --config wrangler.mcp.jsonc
 
 ### 每天
 
-打開管理頁看「待處理」，也看金鑰清單有沒有寄送狀態停在 `pending` 的訂單（有就按「重寄」）。每一項要不是用 CSV 補發、改 Email 後重寄，就是確認無需處理後清除。
+打開管理頁看「待處理」，也看金鑰清單有沒有寄送狀態停在 `pending` 的訂單（超過一天仍未寄出就按「重寄」）。每一項要不是用 CSV 補發、改 Email 後重寄，就是確認無需處理後清除。
 
 ### CSV 匯入補發（Webhook 漏單時使用）
 
@@ -163,7 +163,7 @@ npx wrangler@4.133.0 secret put RESEND_API_KEY --config wrangler.mcp.jsonc
 
 ### 寄送失敗
 
-清單中寄送狀態為 failed，或待處理出現 `DELIVERY_FAILED`：先確認 Resend 設定與寄件網域，再按「重寄」。
+清單中寄送狀態為 failed，或待處理出現 `DELIVERY_FAILED`：系統會在 5 分鐘、30 分鐘、2 小時、6 小時、12 小時後自動換發新金鑰並重寄；買家已經在用的金鑰不會被換掉。全部失敗才會再通知你，這時先確認 Resend 設定與寄件網域，再按「重寄」。需要設定 `PUBLIC_ORIGIN`；上線這項功能之前的訂單不會自動重寄。
 
 ## 疑難排解
 

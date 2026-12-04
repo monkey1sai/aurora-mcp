@@ -17,6 +17,12 @@ test('extractKey prefers header over path and strips path key', () => {
   assert.equal(extractKey(new Request('https://h/mcp')).key, null);
   assert.equal(extractKey(new Request('https://h/mcp', { headers: { authorization: 'Basic abc' } })).key, null);
 });
+test('extractKey accepts the header line as buyers paste it', () => {
+  for (const authorization of ['Bearer Bearer aur_K', 'Bearer Authorization: Bearer aur_K', 'Authorization: Bearer aur_K', 'aur_K', 'bearer  aur_K'])
+    assert.equal(extractKey(new Request('https://h/mcp', { headers: { authorization } })).key, 'aur_K', authorization);
+  for (const authorization of ['Basic aur_K', 'Bearer aur_K extra', 'Bearer'])
+    assert.equal(extractKey(new Request('https://h/mcp', { headers: { authorization } })).key, null, authorization);
+});
 test('extractKey accepts a trailing slash after the path key', () => {
   assert.deepEqual(extractKey(new Request('https://h/mcp/k/aur_PATH/?x=1')), { key: 'aur_PATH', source: 'path', mcpUrl: 'https://h/mcp?x=1' });
 });

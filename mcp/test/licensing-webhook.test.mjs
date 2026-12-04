@@ -51,6 +51,15 @@ test('a signed paid order issues one key and mails the buyer once', () => withMa
   assert.match(sent[0].text, /https:\/\/aurora\.example\/mcp/);
 }));
 
+test('a signature over the data with sorted keys is accepted', () => withMail(async (sent) => {
+  const env = makeEnv(), body = order(), { productId, id, customerData, ...rest } = body.data;
+  const { email, ...customer } = customerData;
+  // Sent out of order, signed in alphabetical order.
+  const raw = JSON.stringify({ ...body, data: { productId, id, customerData: { phone: customer.phone, email, name: customer.name, customFields: customer.customFields }, ...rest } });
+  assert.equal((await post(env, raw, { signature: hmac(JSON.stringify(order().data)) })).status, 200);
+  assert.equal((await list(env)).keys.length, 1); assert.deepEqual(sent.map((m) => m.to[0]), ['buyer@example.com']);
+}));
+
 test('missing, wrong or tampered signatures are rejected without side effects', () => withMail(async (sent) => {
   const env = makeEnv(), good = JSON.stringify(order());
   for (const signature of ['', 'abc', hmac('other'), hmac(good), sign(good).slice(0, 63)]) assert.equal((await post(env, good, { signature })).status, 401);
