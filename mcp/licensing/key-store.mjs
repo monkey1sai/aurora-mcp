@@ -164,6 +164,16 @@ const ROUTES = {
     return json({ ok: true });
   },
 
+  // Also drops the order's resend reminders: following one would give a refunded buyer a working key.
+  async '/refund'(txn, { orderId }) {
+    if (!isText(orderId)) return invalid();
+    const hash = await txn.get('order:' + orderId), rec = hash && await txn.get('key:' + hash);
+    if (!rec) return json({ error: 'NOT_FOUND' }, 404);
+    for (const id of ['delivery-', 'unconfirmed-']) await txn.delete('pending:' + id + orderId);
+    await txn.put('key:' + hash, { ...rec, status: 'disabled' });
+    return json({ changed: rec.status !== 'disabled' });
+  },
+
   // `hash` names the mailed key; a result for a key that has since been replaced is refused.
   async '/delivery'(txn, { orderId, hash: mailed, delivery, error }) {
     if (!isText(orderId) || !DELIVERIES.has(delivery)) return invalid();

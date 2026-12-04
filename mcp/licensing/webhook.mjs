@@ -1,4 +1,4 @@
-// Portaly product webhook: a signed "paid" order issues a key and mails it to the buyer.
+// Portaly product webhook: a signed "paid" order issues a key and mails it to the buyer; "refund" disables it.
 import { issueAndDeliver } from './deliver.mjs';
 import { notifyOwner } from './mailer.mjs';
 import { normalizeEmail, safeEqual } from './keys.mjs';
@@ -11,9 +11,9 @@ const encoder = new TextEncoder();
 const json = (data, status = 200) => Response.json(data, { status, headers: { 'cache-control': 'no-store' } });
 const text = (v) => (typeof v === 'string' ? v.trim() : '');
 
-// X-Portaly-Signature = hex HMAC-SHA256 of JSON.stringify(data). Portaly does not document this;
-// it was observed on a real order (2026-12-03) whose keys may already have been sorted, so the form
-// with sorted keys is accepted too. `event` is outside the signature.
+// X-Portaly-Signature = hex HMAC-SHA256 of JSON.stringify(data), see
+// https://portaly.notion.site/Portaly-Webhook-42514a68630346dca528d5b5bc42df3f. The guide does not say
+// how keys are ordered, so the form with sorted keys is accepted too. `event` is outside the signature.
 const sorted = (v) => (Array.isArray(v) ? v.map(sorted) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v);
 async function validSignature(secret, data, signature) {
   if (!data || typeof data !== 'object' || !signature) return false;
@@ -44,6 +44,23 @@ async function report(env, reason, { id, orderId = '', email, detail, advice }) 
   });
 }
 
+async function refund(env, orderId) {
+  const order = `訂單編號：${orderId.slice(0, 100) || '（無）'}`;
+  try {
+    const res = await env.KEYS.get(env.KEYS.idFromName('keys')).fetch('https://keys/refund', { method: 'POST', body: JSON.stringify({ orderId }) });
+    if (res.status === 400 || res.status === 404) {
+      await report(env, 'REFUND_NO_KEY', { id: 'refund-' + orderId, orderId, detail: 'refunded order has no key', advice: '這筆退款訂單沒有對應的金鑰。請到管理介面確認買家沒有其他金鑰，沒有就清除這個待處理項目。' });
+      return json({ status: 'pending' });
+    }
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    if ((await res.json()).changed) await notifyOwner(env, { subject: 'Aurora：訂單已退款，金鑰已停用', text: `${order}\n買家的金鑰已經不能使用。如果是誤停，請到管理介面按「啟用」。` });
+    return json({ status: 'disabled' });
+  } catch (err) {
+    await report(env, 'REFUND_FAILED', { orderId, detail: String(err?.message || err).slice(0, 100), advice: '訂單已退款，但金鑰沒有停用成功。請到管理介面的金鑰清單找這筆訂單，按「停用」。' });
+    return json({ error: 'REFUND_FAILED' }, 500);
+  }
+}
+
 export async function handleWebhook(bytes, headers, env) {
   if (![env.PORTALY_WEBHOOK_SECRET, env.PORTALY_PRODUCT_ID, env.PUBLIC_ORIGIN].every(configured)) {
     console.error('portaly webhook is not configured');
@@ -71,8 +88,10 @@ export async function handleWebhook(bytes, headers, env) {
   }
   const ours = text(data.productId) === env.PORTALY_PRODUCT_ID.trim();
   console.log(`portaly webhook accepted: event=${text(body?.event).slice(0, 20)} productMatches=${ours}`);
-  if (body?.event !== 'paid' || !ours) return json({ status: 'ignored' });
-  const orderId = text(data.id), email = normalizeEmail(text(data.customerData?.email));
+  if (!ours || !['paid', 'refund'].includes(body?.event)) return json({ status: 'ignored' });
+  const orderId = text(data.id);
+  if (body.event === 'refund') return refund(env, orderId);
+  const email = normalizeEmail(text(data.customerData?.email));
   if (!orderId || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     await report(env, 'WEBHOOK_INVALID_ORDER', { orderId, email, detail: 'order id or buyer email missing' });
     return json({ status: 'pending' });
