@@ -12,13 +12,19 @@ const json = (data, status = 200) => Response.json(data, { status, headers: { 'c
 const text = (v) => (typeof v === 'string' ? v.trim() : '');
 
 // X-Portaly-Signature = hex HMAC-SHA256 of JSON.stringify(data). Portaly does not document this;
-// it was observed on a real order (2026-12-03). `event` is outside the signature.
+// it was observed on a real order (2026-12-03) whose keys may already have been sorted, so the form
+// with sorted keys is accepted too. `event` is outside the signature.
+const sorted = (v) => (Array.isArray(v) ? v.map(sorted) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v);
 async function validSignature(secret, data, signature) {
   if (!data || typeof data !== 'object' || !signature) return false;
   const key = await crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  const bytes = new Uint8Array(await crypto.subtle.sign('HMAC', key, encoder.encode(JSON.stringify(data))));
   // The observed check also tolerated a "sha256=" prefix, so it is unknown whether Portaly sends one.
-  return safeEqual(signature.toLowerCase().replace(/^sha256=/, ''), [...bytes].map((b) => b.toString(16).padStart(2, '0')).join(''));
+  const given = signature.toLowerCase().replace(/^sha256=/, '');
+  for (const form of [data, sorted(data)]) {
+    const bytes = new Uint8Array(await crypto.subtle.sign('HMAC', key, encoder.encode(JSON.stringify(form))));
+    if (await safeEqual(given, [...bytes].map((b) => b.toString(16).padStart(2, '0')).join(''))) return true;
+  }
+  return false;
 }
 
 // With an id, a repeated report is stored and mailed only once.
@@ -85,6 +91,6 @@ export async function handleWebhook(bytes, headers, env) {
     return json({ status: 'duplicate' });
   }
   // deliver() already queued DELIVERY_FAILED; the creator still has to be told.
-  if (result.delivery === 'failed') await notifyOwner(env, { subject: 'Aurora：訂單金鑰已建立但寄送失敗', text: `訂單編號：${orderId.slice(0, 100)}\n請至管理介面重新寄送。` });
+  if (result.delivery === 'failed') await notifyOwner(env, { subject: 'Aurora：訂單金鑰已建立但寄送失敗', text: `訂單編號：${orderId.slice(0, 100)}\n系統會自動重寄；多次失敗才需要你處理，屆時會再通知。` });
   return json({ status: 'issued' });
 }

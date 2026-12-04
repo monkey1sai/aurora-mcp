@@ -1,6 +1,6 @@
 import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { KeyStore } from '../licensing/key-store.mjs';
+import { KeyStore, RETRY_MINUTES } from '../licensing/key-store.mjs';
 import { buildKeyEmail, sendMail, notifyOwner } from '../licensing/mailer.mjs';
 import { issueAndDeliver, rotateAndDeliver } from '../licensing/deliver.mjs';
 import { ns } from './fake-env.mjs';
@@ -181,4 +181,139 @@ test('html body escapes purchaseUrl', () => {
   const { html } = buildKeyEmail({ key: 'aur_x', endpoint: 'https://a/mcp', purchaseUrl: 'https://s/?a=<script>alert(1)</script>' });
   assert.ok(!html.includes('<script>'));
   assert.ok(html.includes('&lt;script&gt;'));
+});
+
+const bodyKey = (call) => call.body.text.match(/aur_[A-Za-z0-9_-]+/)[0];
+// Runs the store's alarm as if `minutes` had passed since the last attempt.
+const later = async (env, minutes) => {
+  const { obj, state } = env.KEYS.instanceFor('keys'), realNow = Date.now, at = realNow() + minutes * 60000;
+  obj.env = env; state.storage.alarm = undefined; Date.now = () => at;
+  try { await obj.alarm(); } finally { Date.now = realNow; }
+  return state.storage.alarm;
+};
+const retryEnv = () => makeEnv({ PUBLIC_ORIGIN: 'https://aurora.example/', OWNER_EMAIL: 'o@example.com' });
+
+test('a failed key mail is sent again automatically with a working key', async () => {
+  const env = retryEnv(); stubFetch(500);
+  await issueAndDeliver(env, input);
+  assert.ok(env.KEYS.instanceFor('keys').state.storage.alarm > Date.now());
+  const calls = stubFetch();
+  await later(env, 4); assert.equal(calls.length, 0);
+  await later(env, 6);
+  assert.deepEqual(calls.map((c) => c.body.to[0]), ['buyer@example.com']);
+  assert.match(calls[0].body.subject, /新金鑰/); assert.match(calls[0].body.text, /已經失效/);
+  assert.ok(calls[0].body.text.includes('https://aurora.example/mcp/k/aur_'));
+  const { hashKey } = await import('../licensing/keys.mjs');
+  assert.equal((await post(env, 'verify', { hash: await hashKey(bodyKey(calls[0])) })).status, 200);
+  const l = await list(env);
+  assert.equal(l.keys.length, 1); assert.equal(l.keys[0].delivery, 'sent'); assert.equal(l.pending.length, 0);
+  await later(env, 60); assert.equal(calls.length, 1);
+});
+
+test('a key mail cut off before it was confirmed is sent again', async () => {
+  const env = retryEnv(); const calls = stubFetch();
+  await post(env, 'issue', { orderId: 'ord-1', email: 'buyer@example.com', source: 'webhook' });
+  await later(env, 6);
+  assert.equal(calls.length, 1); assert.equal((await list(env)).keys[0].delivery, 'sent');
+});
+
+test('a key that is already in use is never replaced', async () => {
+  const env = retryEnv(); const failed = stubFetch(500);
+  await issueAndDeliver(env, input);
+  const { hashKey } = await import('../licensing/keys.mjs'), hash = await hashKey(bodyKey(failed[0]));
+  await post(env, 'verify', { hash });
+  const calls = stubFetch(); await later(env, 6);
+  assert.equal(calls.length, 0); assert.equal((await post(env, 'verify', { hash })).status, 200);
+  const l = await list(env); assert.equal(l.keys[0].delivery, 'sent'); assert.equal(l.pending.length, 0); assert.equal(l.keys[0].deliveryError, undefined);
+});
+
+test('automatic resending stops after the last attempt and tells the owner once', async () => {
+  const env = retryEnv(); stubFetch(500);
+  await issueAndDeliver(env, input);
+  const calls = stubFetch(500); console.error = () => {};
+  // Each attempt is stamped with the simulated time, so the waits add up.
+  let minutes = 0; for (const wait of RETRY_MINUTES) await later(env, minutes += wait + 1);
+  const buyer = () => calls.filter((c) => c.body.to[0] === 'buyer@example.com').length;
+  assert.equal(calls.length, buyer());
+  await later(env, minutes += 6);
+  assert.equal(buyer(), RETRY_MINUTES.length);
+  assert.equal(calls.length - buyer(), 1);
+  assert.equal(await later(env, minutes + 10000), undefined); assert.equal(buyer(), RETRY_MINUTES.length);
+  assert.equal((await list(env)).pending.length, 1);
+});
+
+test('disabled orders and orders from before automatic resending are left alone', async () => {
+  const env = retryEnv(); stubFetch(500);
+  await issueAndDeliver(env, input); await issueAndDeliver(env, { ...input, orderId: 'ord-2' });
+  await post(env, 'status', { orderId: 'ord-1', status: 'disabled' });
+  const { values } = env.KEYS.instanceFor('keys').state.storage;
+  for (const rec of values.values()) if (rec?.orderId === 'ord-2') delete rec.issuedAt;
+  const calls = stubFetch(); await later(env, 6); assert.equal(calls.length, 0);
+});
+
+test('a scheduling failure does not stop the key mail', async () => {
+  const env = retryEnv(); const calls = stubFetch(); console.error = () => {};
+  env.KEYS.instanceFor('keys').state.storage.getAlarm = async () => { throw new Error('x'); };
+  assert.deepEqual(await issueAndDeliver(env, input), { created: true, delivery: 'sent' }); assert.equal(calls.length, 1);
+});
+
+test('an order disabled, resent or delivered while the alarm is busy is not mailed again', async () => {
+  for (const [change, mails, status] of [
+    [(env, orderId) => post(env, 'status', { orderId, status: 'disabled' }), 0, 'disabled'],
+    [(env, orderId) => post(env, 'delivery', { orderId, delivery: 'sent' }), 0, 'active'],
+    [(env, orderId) => rotateAndDeliver(env, { orderId, origin: input.origin }), 1, 'active'],
+    // Resent, with that mail still on its way.
+    [(env, orderId) => post(env, 'rotate', { orderId }), 0, 'active'],
+  ]) {
+    const env = retryEnv(); stubFetch(500);
+    await issueAndDeliver(env, input); await issueAndDeliver(env, { ...input, orderId: 'ord-2', email: 'second@example.com' });
+    const sent = []; let other;
+    globalThis.fetch = async (_url, init) => {
+      const to = JSON.parse(init.body).to[0]; sent.push(to);
+      // The alarm goes by key hash, so either order may come first; change the one still waiting.
+      if (!other) { other = to === input.email ? ['ord-2', 'second@example.com'] : [input.orderId, input.email]; await change(env, other[0]); }
+      return new Response('{}');
+    };
+    await later(env, 6);
+    assert.equal(sent.filter((t) => t === other[1]).length, mails);
+    assert.equal((await list(env)).keys.find((k) => k.orderId === other[0]).status, status);
+  }
+});
+
+test('a last attempt that was cut off still reaches the owner', async () => {
+  const env = retryEnv(); stubFetch(500);
+  await issueAndDeliver(env, input);
+  for (const rec of env.KEYS.instanceFor('keys').state.storage.values.values()) if (rec?.orderId && rec.kind) { rec.retries = RETRY_MINUTES.length; rec.delivery = 'pending'; }
+  const calls = stubFetch(); await later(env, 6);
+  assert.deepEqual(calls.map((c) => c.body.to[0]), ['o@example.com']);
+  await later(env, 600); assert.equal(calls.length, 1);
+});
+
+test('a replacement mail explains how to replace the old connection', () => {
+  const mail = buildKeyEmail({ key: 'aur_x', endpoint: 'https://a/mcp', replacement: true });
+  for (const part of [mail.text, mail.html]) { assert.match(part, /已經失效/); assert.match(part, /claude mcp remove aurora/); }
+  assert.ok(!buildKeyEmail({ key: 'aur_x', endpoint: 'https://a/mcp' }).text.includes('已經失效'));
+});
+
+test('a late result for a replaced key does not change the order', async () => {
+  for (const [late, newer] of [[200, 500], [500, 200]]) {
+    const env = retryEnv(); let first = true;
+    globalThis.fetch = async () => {
+      if (!first) return new Response('{}', { status: newer });
+      first = false; await rotateAndDeliver(env, { orderId: input.orderId, origin: input.origin });
+      return new Response('{}', { status: late });
+    };
+    await issueAndDeliver(env, input);
+    const l = await list(env);
+    assert.equal(l.keys[0].delivery, newer === 200 ? 'sent' : 'failed'); assert.equal(l.pending.length, newer === 200 ? 0 : 1);
+  }
+});
+
+test('enabling an order again schedules its unsent key mail', async () => {
+  const env = retryEnv(); stubFetch(500); await issueAndDeliver(env, input);
+  await post(env, 'status', { orderId: input.orderId, status: 'disabled' });
+  assert.equal(await later(env, 6), undefined);
+  await post(env, 'status', { orderId: input.orderId, status: 'active' });
+  assert.ok(env.KEYS.instanceFor('keys').state.storage.alarm > Date.now());
+  const calls = stubFetch(); await later(env, 6); assert.equal(calls.length, 1);
 });
