@@ -230,6 +230,10 @@ tools/                      serve（含 https／區網模式與自簽憑證 self
 tools/video/, docs/video/    宣傳影片的錄製工具（無頭 Chrome 錄製真實 App）、動態字幕與分鏡
 ```
 
+## Related 相關 repo
+
+- [monkey1sai/jacks-shop](https://github.com/monkey1sai/jacks-shop)（私人 repo，外部無法存取）：維護者在 Portaly 販售的商品清單與共用營運程式。這個 repo 是其中 Aurora 商品的原始碼；商品的上架資訊有變動時，同步更新那份清單的 `docs/products.md`。
+
 ## License 授權
 
 [MIT](LICENSE) © 2026 pixbvr。這個專案由 [Claude Code](https://claude.com/claude-code) 打造。
