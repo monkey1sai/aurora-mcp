@@ -14,6 +14,14 @@ const wrapProject = p => ({ project: p });
 const hasGuzheng = project => project.tracks.some(track => track.instrument?.id === GUZHENG_21.id);
 const hasGuzhengNote = track => track.events.some(event => event.type === 'on' && (event.id !== undefined || event.guzheng !== undefined));
 
+function freezeSnapshot(value) {
+  if (value && typeof value === 'object') {
+    for (const child of Object.values(value)) freezeSnapshot(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
 function setMcpTrack({ project, index, changes: { instrument, ...changes }, expectedRevision }) {
   const current = P.track(project, index);
   if (changes.events && (instrument || current.instrument)) validateAuthoredGuzhengEvents(changes.events, current.events);
@@ -33,8 +41,14 @@ function setMcpTrack({ project, index, changes: { instrument, ...changes }, expe
 async function composeMusic({ project, performance, scene, expectedRevision }, adapters, ctx) {
   if (performance && scene !== undefined) P.fail('INVALID_ARGUMENT', 'Choose either performance or scene');
   if (performance) {
-    // Client snapshots carry technique annotations. Verification requires an independent trusted host record.
-    return C.applyGuzhengPerformance(project, { scope: performance.scope, expectedRevision }, { planGuzheng: adapters.planGuzheng });
+    let snapshot;
+    // The shared contract asks only about changed, selected, unlocked inferred fields.
+    const verifyInferred = typeof adapters.verifyInferred === 'function' ? entry => adapters.verifyInferred({
+      ...entry, source: 'inferred', protected: false, project: snapshot ??= freezeSnapshot(P.copy(project)),
+    }, ctx) : undefined;
+    return C.applyGuzhengPerformance(project, { scope: performance.scope, expectedRevision }, {
+      planGuzheng: adapters.planGuzheng, verifyInferred,
+    });
   }
   if (expectedRevision !== undefined && expectedRevision !== project.revision) {
     P.fail('REVISION_CONFLICT', 'Expected ' + expectedRevision + ', current ' + project.revision);
@@ -58,6 +72,9 @@ async function composeMusic({ project, performance, scene, expectedRevision }, a
 
 // Host adapters may provide planGuzheng(plan), composeGuzhengScene({ scene, project }, ctx)
 // and renderGuzheng(project, options, ctx). Private sample providers live in the render worker.
+// Optional synchronous verifyInferred({ project, revision, trackIndex, eventId, field, beat, dur,
+// note, vel, value, source, protected }, ctx) must return true only for a matching trusted record
+// scoped to the current work and caller. The frozen project snapshot is client input, not evidence.
 export function createServer(adapters = {}) {
   const server = new McpServer({ name: 'aurora-mcp', version: P.VERSION }, { capabilities: { tools: {}, resources: {}, prompts: {} }, instructions: 'Compose music, sound and SFX with five Beethoven-inspired axes. Projects are client-owned immutable values: retain the returned project, pass it to the next tool, and save snapshots for undo/redo. No historical attribution is implied. First inspect get_capabilities and catalog. Rendered WAV is artifact-ready only after successful rendering; queued browser jobs need the user to open their render URL. No universal aesthetic or client compatibility guarantee.' });
   const register = (name, description, schema, run, readOnly = true) => server.registerTool(name, {

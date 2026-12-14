@@ -87,7 +87,7 @@ const GuzhengScope = z.discriminatedUnion('kind', [
 ]);
 export const Compose = ProjectInput.extend({
   performance: z.object({ scope: GuzhengScope.optional() }).strict()
-    .describe('Fill missing techniques on a score, section or note. Use explicit notation edits to replace existing fields in a client-owned project.').optional(),
+    .describe('Fill missing techniques or revise host-verified inferred techniques on a score, section or note. Use explicit notation edits to replace authored fields.').optional(),
   scene: z.string().min(1).max(500).refine(scene => scene.trim().length > 0).optional(),
   expectedRevision: i(0, 1000000).optional(),
 });

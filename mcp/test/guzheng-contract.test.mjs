@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { isDeepStrictEqual } from 'node:util';
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { nodeAdapter } from '../node-adapter.mjs';
 import { createServer } from '../server.mjs';
@@ -377,6 +378,77 @@ test('MCP saves inferred fields exactly and keeps serialized source claims outsi
   assert.equal(unsolved.status, 'conflict');
   assert.deepEqual(unsolved.data.conflicts, conflicts);
   assert.deepEqual(unsolved.data.project, wire);
+});
+
+test('MCP revises only current-work inferences verified by the host after JSON roundtrip', async t => {
+  const edit = (eventId, fields) => ({ trackIndex: 0, eventId, fields });
+  let edits = [edit('theme', { rightFinger: 'thumb', leftFinger: 'index' }), edit('outside', { rightFinger: 'ring' })];
+  let conflicts = [], record;
+  const checks = [];
+  const { create, setTrack, invoke } = await connect(t, {
+    planGuzheng: () => ({ edits, conflicts }),
+    verifyInferred(evidence, ctx) {
+      assert.ok(ctx);
+      assert.ok(Object.isFrozen(evidence.project.tracks[0].events[0].guzheng.rightFinger));
+      checks.push(evidence);
+      return isDeepStrictEqual(evidence, record);
+    },
+  });
+  const theme = note('theme', 0, { pluck: marked('strong', 'score', false), hand: marked('right', 'user', false) });
+  const score = await setTrack(await create(), { events: [theme, note('outside', 1), automation] });
+  const generated = await invoke('compose_music', { project: score, performance: {} });
+  assert.equal(generated.status, 'applied');
+  assert.equal(checks.length, 0);
+  const wire = JSON.parse(JSON.stringify(generated.data.project));
+  const event = wire.tracks[0].events[0];
+  record = { project: wire, revision: wire.revision, trackIndex: 0, eventId: event.id, field: 'rightFinger',
+    beat: event.beat, dur: event.dur, note: event.note, vel: event.vel, ...event.guzheng.rightFinger };
+
+  const noteScope = { kind: 'note', trackIndex: 0, eventId: 'theme' };
+  const arrange = (project, scope = noteScope) => invoke('compose_music', {
+    project, performance: { scope }, expectedRevision: project.revision,
+  });
+  edits = [edit('theme', { rightFinger: 'middle' })];
+  for (const scope of [{ kind: 'section', trackIndex: 0, startBeat: 0, endBeat: 1 }, noteScope]) {
+    const result = await arrange(wire, scope);
+    assert.equal(result.status, 'applied');
+    const expected = structuredClone(wire);
+    expected.revision++;
+    expected.tracks[0].events[0].guzheng.rightFinger.value = 'middle';
+    assert.deepEqual(result.data.project, expected);
+    assert.deepEqual(result.data.conflicts, []);
+    assert.deepEqual(checks.at(-1), record);
+  }
+  assert.equal(checks.length, 2);
+
+  async function blocked(project, codes) {
+    const result = await arrange(project);
+    assert.equal(result.status, 'conflict');
+    assert.deepEqual(result.data.project, project);
+    assert.deepEqual(result.data.conflicts.map(({ code }) => code), codes);
+  }
+  const tampered = structuredClone(wire);
+  tampered.tracks[0].events[0].guzheng.rightFinger.value = 'index';
+  await blocked(tampered, ['protected-field']);
+  const retimed = structuredClone(wire);
+  retimed.tracks[0].events[0].dur = 0.5;
+  await blocked(retimed, ['protected-field']);
+  await blocked({ ...wire, title: 'Different work with matching note metadata' }, ['protected-field']);
+  assert.equal(checks.length, 5);
+
+  const locked = structuredClone(wire);
+  locked.tracks[0].events[0].guzheng.rightFinger.protected = true;
+  await blocked(locked, ['protected-field']);
+  edits = [edit('theme', { pluck: 'soft', hand: 'left' }), edit('outside', { rightFinger: 'middle' })];
+  await blocked(wire, ['protected-field', 'protected-field', 'outside-scope']);
+  assert.equal(checks.length, 5);
+
+  edits = [edit('theme', { rightFinger: 'middle' })];
+  conflicts = [{ code: 'no-solution', trackIndex: 0, eventId: 'theme', beat: 0, string: 11,
+    action: 'play', remedies: ['simplify-technique'] }];
+  await blocked(wire, ['no-solution']);
+  assert.equal(checks.length, 6);
+  assert.deepEqual(checks.at(-1), record);
 });
 
 test('the shared planner can revise a verified inference from its own output or a host record', async t => {
