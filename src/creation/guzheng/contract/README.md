@@ -4,7 +4,11 @@
 
 `project.js` 的 `createProject({ instrument: GUZHENG_21, ... })` 建立啟用古箏的第一軌。`enableGuzheng(project, index = 0, expectedRevision?)` 可在既有音軌明確啟用並補音符 ID，原有音高、節奏、力度、音色和其他軌資料都會保留。`compose(project)` 在空白的古箏軌生成新譜時，將音高對到最近的定弦音，同距取較低音。`compose` 和 `applyPhrase` 遇到已有音符的古箏軌會回 `GUZHENG_SCORE_EXISTS`，作者可透過既有 `setTrack` 明確更換樂譜。
 
+只有自動化的古箏軌可直接作曲或套用樂句，原事件的拍點、值和相對順序會保留。若原自動化超出新樂句時長，或自動展演會寫入同一個 macro，`applyPhrase` 回 `GUZHENG_AUTOMATION_CONFLICT`，原譜維持原樣。
+
 MCP 可在 `Create` 和 `Track` 增加選填的 `instrument`，在 `on` 事件增加選填的 `id` 和 `guzheng`，並在 Track 或 Project 驗證呼叫 `validateProject` 檢查跨欄位條件。舊軌的 `on` 維持原格式。現代軌的 `on` 需要在該軌唯一的 `id`，自動化事件則維持原事件種類。`Create` 和 `Track` 共用 `score.js` 的 `GUZHENG_21` 常數。`validateGuzhengFields(fields, duration)` 可重用於事件 refinement，完整 project 上限沿用 `validateProject`。
+
+通過事件格式驗證後，MCP `set_track` 可用 `validateAuthoredGuzhengEvents(events, previousEvents)` 檢查作者提供的替換事件。`add_track` 可用同一函式，省略 `previousEvents`。作者可用 `user` 或 `score` 標記新增及修改的欄位。隨替換事件帶回 `inferred` 時，必須和同音軌、同事件 ID 的舊欄位完整一致，包含 `protected`。完整 project 的匯入、輸出與渲染保留合法的 `inferred` 欄位，來源標記本身無法證明編排器可以覆寫它。
 
 音軌中的 `instrument` 和 `events` 片段範例如下。
 
@@ -38,9 +42,11 @@ MCP 可在 `Create` 和 `Track` 增加選填的 `instrument`，在 `on` 事件�
 
 ## 演奏模組接線
 
-`compose.js` 匯出 `guzhengPerformancePlan(project, scope?)` 和 `applyGuzhengPerformance(project, { scope?, expectedRevision? }, { planGuzheng })`。`scope` 可指定 `{ kind: 'score' }`、`{ kind: 'section', startBeat, endBeat, trackIndex? }`、`{ kind: 'note', trackIndex, eventId }`。分段以起音拍點是否落在 `[startBeat, endBeat)` 為準。計畫包含種子、速度、曲長、revision 及所有現代古箏軌，事件依拍點及 ID 排序，`selected` 標示可編輯音符，其餘音符提供重疊與指法衝突的上下文。每個事件包含 `{ id, note, beat, vel, dur, selected, openString, fields }`。
+`compose.js` 匯出 `guzhengPerformancePlan(project, scope?)` 和 `applyGuzhengPerformance(project, { scope?, expectedRevision? }, { planGuzheng, verifyInferred? })`。`scope` 可指定 `{ kind: 'score' }`、`{ kind: 'section', startBeat, endBeat, trackIndex? }`、`{ kind: 'note', trackIndex, eventId }`。分段以起音拍點是否落在 `[startBeat, endBeat)` 為準。計畫包含種子、速度、曲長、revision 及所有現代古箏軌，事件依拍點及 ID 排序，`selected` 標示可編輯音符，其餘音符提供重疊與指法衝突的上下文。每個事件包含 `{ id, note, beat, vel, dur, selected, openString, fields }`。
 
-第三層可由 `src/creation/guzheng/performance/**` 匯出同步 `planGuzheng(plan)`，`mcp/guzheng-performance/**` 載入後傳入。回傳 `{ edits, conflicts }`，每筆 edit 為 `{ trackIndex, eventId, fields }`，`fields` 只提供原始技法值，例如 `{ string: 11, leftFinger: 'thumb' }`。其來源由共用層標為 `inferred`。有任何衝突時會原子保留原譜及 revision，成功時只更新範圍內未保護的技法欄位。結果為 `{ status, project, plan, conflicts }`，`status` 可為 `applied`、`unchanged` 或 `conflict`。若呼叫時 solver 尚未接入，會回 `GUZHENG_PERFORMANCE_UNAVAILABLE`。
+第三層可由 `src/creation/guzheng/performance/**` 匯出同步 `planGuzheng(plan)`，`mcp/guzheng-performance/**` 載入後傳入。回傳 `{ edits, conflicts }`，每筆 edit 為 `{ trackIndex, eventId, fields }`，`fields` 只提供原始技法值，例如 `{ string: 11, leftFinger: 'thumb' }`。其來源由共用層標為 `inferred`。有任何衝突時會原子保留原譜及 revision。成功時可補入範圍內缺少的欄位，或調整來源已查證且未鎖定的系統欄位。`user`、`score` 欄位維持作者指定，即使 `protected` 為 `false`。結果為 `{ status, project, plan, conflicts }`，`status` 可為 `applied`、`unchanged` 或 `conflict`。若呼叫時 solver 尚未接入，會回 `GUZHENG_PERFORMANCE_UNAVAILABLE`。
+
+共用層會記錄同一程序中已成功編排的回傳物件及其技法值，後續編排可調整這些欄位。完整 project 經 JSON 往返後，主機有自己的可信編排紀錄時，可傳入同步 `verifyInferred({ revision, trackIndex, eventId, field, beat, dur, note, vel, value })`。回傳 `true` 代表已依本次 project 和既有紀錄核實該欄位。MCP `compose_music` 收到客戶端 project 時可省略此 callback，系統仍可補齊空白欄位。等值提案維持原欄位及來源。若要更改作者指定或來源未查證的欄位，衝突建議為 `edit-notation`。
 
 衝突格式為 `{ code, trackIndex, eventId, beat, string, action, remedies }`，例如 `{ "code": "hand-busy", "trackIndex": 0, "eventId": "theme-1", "beat": 0.5, "string": 11, "action": "bend", "remedies": ["change-fingering", "change-timing"] }`。`string` 未定時用 `null`。分類和可建議的改法由 `GUZHENG_CONFLICT_CODES` 與 `GUZHENG_REMEDIES` 匯出。需要更動音高或時間時，由呼叫端依建議發起明確的樂譜編輯。
 

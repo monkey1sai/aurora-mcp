@@ -57,7 +57,7 @@ export function compose(project) {
       cycle++;
     }
     main.events = main.instrument
-      ? withGuzhengEventIds(events.map(event => ({ ...event, note: nearestGuzhengPitch(event.note) })))
+      ? [...main.events, ...withGuzhengEventIds(events.map(event => ({ ...event, note: nearestGuzhengPitch(event.note) })))]
       : events;
   });
 }
@@ -301,6 +301,11 @@ export function loadTour(id, mode = 'final') {
   if (mode === 'timeline') for (const e of tourControlEvents(t, { rate: 16 })) events.push({ beat: e.time * p.globals['global.bpm'] / 60, type: e.type, values: e.values });
   p.tracks[0].events = events; return validateProject(p);
 }
+function controlsPhraseMacro(event, index) {
+  const id = 'macro' + (index + 1);
+  return event.index === index || event.id === id || Object.hasOwn(event.values ?? {}, id);
+}
+
 /** Preset audition phrase; 'auto' picks the website ▶ demo phrase for the patch, macroRides adds its moving macro knobs. */
 export function applyPhrase(project, phrase = 'auto', index = 0, { macroRides = false, demoMacros } = {}) {
   const t0 = track(project, index), factory = PRESETS.find(x => x.name === t0.patch.name);
@@ -309,13 +314,21 @@ export function applyPhrase(project, phrase = 'auto', index = 0, { macroRides = 
   return edited(project, p => {
     const t = track(p, index);
     checkScoreReplacement(t);
-    p.lengthBeats = def.lengthBeats; p.globals['global.bpm'] = def.bpm; t.events = copy(def.events);
+    const automation = t.instrument ? t.events : [];
+    if (automation.some(event => event.beat > def.lengthBeats || event.beat + (event.beats ?? 0) > def.lengthBeats + 1e-6)) {
+      fail('GUZHENG_AUTOMATION_CONFLICT', 'Existing guzheng automation extends beyond the phrase length');
+    }
+    p.lengthBeats = def.lengthBeats; p.globals['global.bpm'] = def.bpm;
+    let events = copy(def.events);
     if (macroRides) {
       const values = [1, 2, 3, 4].map(i => +(t.patch.params['macro' + i] ?? 0));
       const rides = planMacroRides({ lengthBeats: def.lengthBeats, demoMacros: demoMacros ?? factory?.demoMacros ?? null, macros: t.patch.macros, values });
-      t.events = withMacroRides({ ...def, events: t.events, loop: false }, rides, values).events;
+      if (rides.some(ride => automation.some(event => controlsPhraseMacro(event, ride.index)))) {
+        fail('GUZHENG_AUTOMATION_CONFLICT', 'Phrase macro rides would change an existing guzheng macro automation lane');
+      }
+      events = withMacroRides({ ...def, events, loop: false }, rides, values).events;
     }
-    if (t.instrument) t.events = withGuzhengEventIds(t.events);
+    t.events = t.instrument ? [...automation, ...withGuzhengEventIds(events)] : events;
   });
 }
 export function catalog() {

@@ -103,3 +103,23 @@ export function validateGuzhengFields(fields, duration) {
     bool(entry.protected, path + '.protected');
   }
 }
+
+export function sameGuzhengValue(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every(key => Object.hasOwn(b, key) && sameGuzhengValue(a[key], b[key]));
+}
+
+/** Call on validated event input for an authored add/replace, with the prior events of the same track. */
+export function validateAuthoredGuzhengEvents(events, previousEvents = []) {
+  const prior = new Map(previousEvents.filter(event => event.type === 'on').map(event => [event.id, event.guzheng]));
+  for (const event of events) {
+    if (event.type !== 'on') continue;
+    for (const [field, entry] of Object.entries(event.guzheng ?? {})) {
+      if (entry.source === 'inferred' && !sameGuzhengValue(entry, prior.get(event.id)?.[field])) {
+        fail('INVALID_ARGUMENT', 'Authored technique changes must use source "user" or "score"');
+      }
+    }
+  }
+}

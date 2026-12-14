@@ -1,7 +1,10 @@
 import { bounded, choice, copy, edited, fail, validateProject } from '../../project.js';
 import {
-  GUZHENG_21, GUZHENG_21_TUNING, GUZHENG_FIELDS, guzhengKeys, validateGuzhengFields, validateGuzhengId,
+  GUZHENG_21, GUZHENG_21_TUNING, GUZHENG_FIELDS, guzhengKeys, sameGuzhengValue, validateGuzhengFields, validateGuzhengId,
 } from './score.js';
+
+// Only this process's accepted solver edits are recorded here. Serialization carries no such evidence.
+const appliedInferences = new WeakMap();
 
 export const GUZHENG_SCOPE_KINDS = Object.freeze(['score', 'section', 'note']);
 export const GUZHENG_CONFLICT_CODES = Object.freeze([
@@ -10,7 +13,7 @@ export const GUZHENG_CONFLICT_CODES = Object.freeze([
 ]);
 export const GUZHENG_REMEDIES = Object.freeze([
   'choose-string', 'change-fingering', 'change-timing', 'simplify-technique', 'adjust-pitch',
-  'unlock-field', 'include-note',
+  'unlock-field', 'include-note', 'edit-notation',
 ]);
 
 /** Section scope uses note onset in [startBeat, endBeat); all other notes remain visible as context. */
@@ -69,25 +72,20 @@ function validateConflict(conflict, lengthBeats, find) {
   for (const remedy of conflict.remedies) choice(remedy, GUZHENG_REMEDIES, 'conflict.remedy');
 }
 
-function sameValue(a, b) {
-  if (a === b) return true;
-  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
-  const keys = Object.keys(a);
-  return keys.length === Object.keys(b).length && keys.every(key => Object.hasOwn(b, key) && sameValue(a[key], b[key]));
-}
-
 /**
  * The host supplies the synchronous solver as planGuzheng(plan) => { edits, conflicts }.
  * Each edit supplies { trackIndex, eventId, fields: { [field]: value } }. Inferred edits
  * are committed as a single revision. Pitch, time, event membership and other tracks' data stay intact.
+ * A host can verify imported inference against its own trusted record via verifyInferred(field) => true.
  */
-export function applyGuzhengPerformance(project, { scope, expectedRevision } = {}, { planGuzheng } = {}) {
+export function applyGuzhengPerformance(project, { scope, expectedRevision } = {}, { planGuzheng, verifyInferred } = {}) {
   const plan = guzhengPerformancePlan(project, scope);
   if (expectedRevision !== undefined) {
     bounded(expectedRevision, 0, 1000000, 'expectedRevision', true);
     if (expectedRevision !== project.revision) fail('REVISION_CONFLICT', 'Expected ' + expectedRevision + ', current ' + project.revision);
   }
   if (typeof planGuzheng !== 'function') fail('GUZHENG_PERFORMANCE_UNAVAILABLE', 'The guzheng-21 performance solver is not installed');
+  if (verifyInferred !== undefined && typeof verifyInferred !== 'function') fail('INVALID_ARGUMENT', 'verifyInferred must be a host callback');
 
   const byTrack = new Map(plan.tracks.map(track => [track.trackIndex, new Map(track.events.map(event => [event.id, event]))]));
   const find = (trackIndex, eventId) => {
@@ -104,6 +102,8 @@ export function applyGuzhengPerformance(project, { scope, expectedRevision } = {
   }
   for (const conflict of conflicts) validateConflict(conflict, project.lengthBeats, find);
   const blocked = copy(conflicts), updates = new Map();
+  const previousInferences = appliedInferences.get(project);
+  const nextInferences = new Map(previousInferences);
   for (const edit of edits) {
     guzhengKeys(edit, ['trackIndex', 'eventId', 'fields'], 'performance edit');
     validateGuzhengId(edit.eventId, 'performance edit.eventId');
@@ -116,12 +116,27 @@ export function applyGuzhengPerformance(project, { scope, expectedRevision } = {
     updates.set(key, fields);
     for (const [field, entry] of Object.entries(fields)) {
       const existing = event.fields[field];
-      if (existing && sameValue(existing.value, entry.value)) { delete fields[field]; continue; }
-      if (!event.selected || existing?.protected) blocked.push({
-        code: event.selected ? 'protected-field' : 'outside-scope', trackIndex: edit.trackIndex, eventId: event.id,
+      if (existing && sameGuzhengValue(existing.value, entry.value)) { delete fields[field]; continue; }
+      const fieldKey = key + ':' + field;
+      const note = { beat: event.beat, dur: event.dur, note: event.note, vel: event.vel };
+      let remedy;
+      if (!event.selected) remedy = 'include-note';
+      else if (existing?.source === 'inferred' && existing.protected) remedy = 'unlock-field';
+      else if (existing) {
+        const current = { ...note, value: existing.value };
+        const verified = existing.source === 'inferred' && (
+          sameGuzhengValue(previousInferences?.get(fieldKey), current) || verifyInferred?.(copy({
+            revision: project.revision, trackIndex: edit.trackIndex, eventId: event.id, field, ...current,
+          })) === true
+        );
+        if (!verified) remedy = 'edit-notation';
+      }
+      if (remedy) blocked.push({
+        code: remedy === 'include-note' ? 'outside-scope' : 'protected-field', trackIndex: edit.trackIndex, eventId: event.id,
         beat: event.beat, string: event.fields.string?.value ?? event.openString, action: field,
-        remedies: [event.selected ? 'unlock-field' : 'include-note'],
+        remedies: [remedy],
       });
+      else nextInferences.set(fieldKey, { ...note, value: copy(entry.value) });
     }
   }
   if (blocked.length) return { status: 'conflict', project, plan, conflicts: blocked };
@@ -133,5 +148,6 @@ export function applyGuzhengPerformance(project, { scope, expectedRevision } = {
       if (fields && Object.keys(fields).length) event.guzheng = { ...event.guzheng, ...copy(fields) };
     }
   }, expectedRevision);
+  appliedInferences.set(result, nextInferences);
   return { status: 'applied', project: result, plan: guzhengPerformancePlan(result, scope), conflicts: [] };
 }
