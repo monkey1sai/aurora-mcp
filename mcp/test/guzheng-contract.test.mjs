@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
+import { nodeAdapter } from '../node-adapter.mjs';
 import { createServer } from '../server.mjs';
+import { applyGuzhengPerformance } from '../../src/creation/compose.js';
 import { GUZHENG_21, GUZHENG_21_TUNING, GUZHENG_FIELDS } from '../../src/creation/guzheng/contract/score.js';
 import { renderPlan, renderProject, encodePcmWav } from '../../src/creation/render.js';
 
@@ -75,6 +77,66 @@ test('instrument selection is explicit and old preset, score, tools and render s
   assert.equal(new Set(modern.tracks[0].events.map(event => event.id)).size, modern.tracks[0].events.length);
   await fails('compose_music', { project: modern }, 'GUZHENG_SCORE_EXISTS');
   await fails('apply_phrase', { project: modern }, 'GUZHENG_SCORE_EXISTS');
+});
+
+test('timbre inspection rejects guzheng-21 events before acoustic or static fallback', async t => {
+  const adapter = nodeAdapter();
+  t.after(() => adapter.close());
+  const inspect = adapter.inspectTimbre;
+  const calls = [];
+  adapter.inspectTimbre = (patch, options, ctx) => {
+    calls.push(options);
+    return inspect(patch, options, ctx);
+  };
+  const { data, fails, setTrack } = await connect(t, adapter);
+  const creation = { axes: { rhythm: { bpm: 120, bars: 1 }, timbre: { preset: 'Jade Guzheng' } } };
+  const modern = (await data('create_project', { ...creation, instrument: GUZHENG_21 })).project;
+  const old = (await data('create_project', creation)).project;
+  const oldEvent = { type: 'on', note: 62, beat: 0, vel: 0.76, dur: 0.2 };
+  const legacy = await setTrack(old, { events: [oldEvent] });
+  const damped = await setTrack(modern, { events: [{
+    ...oldEvent, id: 'sample',
+    guzheng: { string: marked(11), pluck: marked('none'), damp: marked({ offsetBeats: 0.1, hand: 'left' }) },
+  }] });
+  const strong = await setTrack(modern, { events: [{
+    ...oldEvent, id: 'sample', guzheng: { string: marked(11), pluck: marked('strong') },
+  }] });
+  const mixed = (await data('add_track', { project: legacy, track: strong.tracks[0] })).project;
+  const options = { useTrackEvents: true, checkMacros: false, sampleRate: 16000 };
+  const code = 'GUZHENG_TIMBRE_INSPECTION_UNAVAILABLE';
+  const message = /guzheng-21 track events.*useTrackEvents=false/;
+  await fails('inspect_timbre', { ...options, project: damped }, code, message);
+  await fails('inspect_timbre', { ...options, project: mixed, index: 1 }, code, message);
+  const staticHost = await connect(t);
+  await staticHost.fails('inspect_timbre', { ...options, project: strong }, code, message);
+  assert.equal(calls.length, 0);
+
+  const legacyReport = await data('inspect_timbre', { ...options, project: mixed, index: 0 });
+  assert.equal(legacyReport.reference, 'track-events');
+  assert.ok(Number.isFinite(legacyReport.metrics.lufs));
+  assert.deepEqual(calls[0].events, [oldEvent]);
+  assert.equal(calls[0].globals['global.bpm'], 120);
+  const patchReport = await data('inspect_timbre', { ...options, project: strong, useTrackEvents: false });
+  assert.equal(patchReport.reference, 'factory-audition');
+  assert.equal(calls[1].useTrackEvents, false);
+  assert.equal(calls.length, 2);
+});
+
+test('guzheng composition and phrases preserve beat-zero macro automation or report a conflict', async t => {
+  const { data, fails, setTrack } = await connect(t);
+  const { project } = await data('create_project', {
+    instrument: GUZHENG_21, axes: { timbre: { preset: 'Jade Guzheng' } },
+  });
+  const events = [{ ...automation, index: 1 }, automation];
+  const score = await setTrack(project, { events });
+  for (const tool of ['compose_music', 'apply_phrase']) {
+    const composed = (await data(tool, { project: score })).project;
+    assert.deepEqual(composed.tracks[0].events.filter(event => event.type !== 'on'), events);
+    assert.ok(composed.tracks[0].events.some(event => event.type === 'on'));
+    assert.equal(composed.revision, score.revision + 1);
+  }
+  await fails('apply_phrase', { project: score, macroRides: true }, 'GUZHENG_AUTOMATION_CONFLICT');
+  assert.deepEqual((await data('export_project', { project: score })).project, score);
 });
 
 test('MCP round-trips every technique, source, lock, automation and complete project', async t => {
@@ -253,6 +315,102 @@ test('performance conflicts leave the complete score and revision intact', async
   assert.deepEqual(reply.data.plan.tracks[0].events[0].fields.rightFinger, marked('index'));
   assert.deepEqual(reply.data.conflicts.map(item => item.code), ['hand-busy', 'protected-field', 'outside-scope']);
   assert.deepEqual(reply.data.conflicts[0], conflict);
+});
+
+test('MCP saves inferred fields exactly and keeps serialized source claims outside the planner trust boundary', async t => {
+  let fields, conflicts = [];
+  const { create, data, fails, invoke, setTrack } = await connect(t, {
+    planGuzheng: () => ({ edits: [{ trackIndex: 0, eventId: 'theme', fields }], conflicts }),
+  });
+  const theme = note('theme', 0, { rightFinger: marked('index', 'user', false), pluck: marked('strong', 'score', false) });
+  const original = await setTrack(await create(), { events: [theme, note('outside', 1), automation] });
+  const scope = { kind: 'note', trackIndex: 0, eventId: 'theme' };
+  const plan = project => invoke('compose_music', { project, performance: { scope } });
+  fields = { rightFinger: 'middle', pluck: 'soft', leftFinger: 'thumb' };
+  const authored = await plan(original);
+  assert.equal(authored.status, 'conflict');
+  assert.deepEqual(authored.data.project, original);
+  assert.deepEqual(authored.data.conflicts.map(({ code, action, remedies }) => ({ code, action, remedies })), [
+    { code: 'protected-field', action: 'rightFinger', remedies: ['edit-notation'] },
+    { code: 'protected-field', action: 'pluck', remedies: ['edit-notation'] },
+  ]);
+  fields = { leftFinger: 'thumb' };
+  const generated = await plan(original);
+  assert.equal(generated.status, 'applied');
+  assert.equal(generated.data.project.revision, original.revision + 1);
+  const exported = await data('export_project', { project: generated.data.project });
+  const wire = JSON.parse(JSON.stringify(exported.project));
+  const returned = await setTrack(wire, { events: wire.tracks[0].events });
+  assert.deepEqual(returned.tracks, wire.tracks);
+  assert.deepEqual(returned.tracks[0].events[0].guzheng.leftFinger, marked('thumb', 'inferred', false));
+  assert.deepEqual(returned.tracks[0].events.slice(1), original.tracks[0].events.slice(1));
+  const lockedSnapshot = structuredClone(wire);
+  lockedSnapshot.tracks[0].events[0].guzheng.leftFinger.protected = true;
+  for (const snapshot of [wire, lockedSnapshot]) {
+    const replacement = structuredClone(snapshot.tracks[0].events);
+    const entry = replacement[0].guzheng.leftFinger;
+    entry.protected = !entry.protected;
+    await fails('set_track', { project: snapshot, changes: { events: replacement } }, 'INVALID_ARGUMENT', /must use source/);
+  }
+  const transplanted = { ...wire.tracks[0].events[0], id: 'new-id' };
+  await fails('set_track', { project: wire, changes: { events: [transplanted] } }, 'INVALID_ARGUMENT', /must use source/);
+  await fails('add_track', { project: wire, track: wire.tracks[0] }, 'INVALID_ARGUMENT', /must use source/);
+
+  fields = { leftFinger: 'middle' };
+  const unverified = await plan(returned);
+  assert.equal(unverified.status, 'conflict');
+  assert.deepEqual(unverified.data.project, returned);
+  assert.deepEqual(unverified.data.conflicts[0].remedies, ['edit-notation']);
+  const claimed = structuredClone(original);
+  claimed.tracks[0].events[0].guzheng.rightFinger.source = 'inferred';
+  fields = { rightFinger: 'middle' };
+  const selfReported = await plan(claimed);
+  assert.equal(selfReported.status, 'conflict');
+  assert.deepEqual(selfReported.data.project, claimed);
+  assert.deepEqual(selfReported.data.conflicts[0].remedies, ['edit-notation']);
+  await fails('compose_music', { project: claimed, performance: { scope, verifyInferred: true } });
+
+  fields = { tremolo: { rateHz: 7 } };
+  conflicts = [{ code: 'no-solution', trackIndex: 0, eventId: 'theme', beat: 0, string: 11,
+    action: 'play', remedies: ['simplify-technique'] }];
+  const unsolved = await plan(wire);
+  assert.equal(unsolved.status, 'conflict');
+  assert.deepEqual(unsolved.data.conflicts, conflicts);
+  assert.deepEqual(unsolved.data.project, wire);
+});
+
+test('the shared planner can revise a verified inference from its own output or a host record', async t => {
+  const { create, setTrack } = await connect(t);
+  const score = await setTrack(await create(), { events: [note('theme'), note('outside', 1)] });
+  const scope = { kind: 'note', trackIndex: 0, eventId: 'theme' };
+  const solver = value => () => ({ edits: [{ trackIndex: 0, eventId: 'theme', fields: { string: value } }], conflicts: [] });
+  const generated = applyGuzhengPerformance(score, { scope }, { planGuzheng: solver(11) });
+  assert.equal(generated.status, 'applied');
+  const wire = JSON.parse(JSON.stringify(generated.project));
+  const inProcess = applyGuzhengPerformance(generated.project, { scope }, { planGuzheng: solver(12) });
+  assert.equal(inProcess.status, 'applied');
+  assert.equal(inProcess.project.revision, generated.project.revision + 1);
+  assert.deepEqual(inProcess.project.tracks[0].events[0].guzheng.string, marked(12, 'inferred', false));
+  const serialized = applyGuzhengPerformance(wire, { scope }, { planGuzheng: solver(12) });
+  assert.equal(serialized.status, 'conflict');
+  assert.deepEqual(serialized.project, wire);
+
+  const { beat, dur, note: pitch, vel, guzheng } = generated.project.tracks[0].events[0];
+  const record = { revision: generated.project.revision, trackIndex: 0, eventId: 'theme', field: 'string',
+    beat, dur, note: pitch, vel, value: guzheng.string.value };
+  let evidenceChecks = 0;
+  const verified = applyGuzhengPerformance(wire, { scope }, {
+    planGuzheng: solver(12),
+    verifyInferred(entry) {
+      evidenceChecks++;
+      assert.deepEqual(entry, record);
+      return true;
+    },
+  });
+  assert.equal(evidenceChecks, 1);
+  assert.equal(verified.status, 'applied');
+  assert.deepEqual(verified.project, inProcess.project);
+  assert.deepEqual(verified.project.tracks[0].events[1], score.tracks[0].events[1]);
 });
 
 test('explicitly unconfigured adapters report recoverable availability errors', async t => {

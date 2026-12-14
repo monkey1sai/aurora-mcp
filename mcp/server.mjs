@@ -5,7 +5,7 @@ import * as P from '../src/creation/project.js';
 import * as C from '../src/creation/compose.js';
 import * as L from '../src/creation/library.js';
 import * as TE from '../src/creation/timbre-engine.js';
-import { GUZHENG_21, withGuzhengEventIds } from '../src/creation/guzheng/contract/score.js';
+import { GUZHENG_21, validateAuthoredGuzhengEvents, withGuzhengEventIds } from '../src/creation/guzheng/contract/score.js';
 import { inspectTimbreStatic } from '../src/creation/timbre-analysis.js';
 import { renderPlan } from '../src/creation/render.js';
 const obj = fields => z.object(fields).strict();
@@ -14,24 +14,9 @@ const wrapProject = p => ({ project: p });
 const hasGuzheng = project => project.tracks.some(track => track.instrument?.id === GUZHENG_21.id);
 const hasGuzhengNote = track => track.events.some(event => event.type === 'on' && (event.id !== undefined || event.guzheng !== undefined));
 
-function checkAuthoredEvents(events, previousEvents = []) {
-  if (!events) return;
-  const previousNotes = new Map(previousEvents.filter(event => event.type === 'on').map(event => [event.id, event]));
-  for (const event of events) {
-    if (event.type !== 'on' || !event.guzheng) continue;
-    for (const [field, entry] of Object.entries(event.guzheng)) {
-      if (entry.source !== 'inferred') continue;
-      const previous = previousNotes.get(event.id)?.guzheng?.[field];
-      if (previous?.source !== 'inferred' || JSON.stringify(previous.value) !== JSON.stringify(entry.value)) {
-        P.fail('INVALID_ARGUMENT', 'Authored technique changes must use source "user" or "score"; keep "inferred" for values returned by the planner or composer');
-      }
-    }
-  }
-}
-
 function setMcpTrack({ project, index, changes: { instrument, ...changes }, expectedRevision }) {
   const current = P.track(project, index);
-  if (instrument || current.instrument) checkAuthoredEvents(changes.events, current.events);
+  if (changes.events && (instrument || current.instrument)) validateAuthoredGuzhengEvents(changes.events, current.events);
   if (!instrument || current.instrument) return P.setTrack(project, index, changes, expectedRevision);
   if (!Object.keys(changes).length) return P.enableGuzheng(project, index, expectedRevision);
   // Opting in and supplying track changes is one revision, including an explicit replacement score.
@@ -47,7 +32,10 @@ function setMcpTrack({ project, index, changes: { instrument, ...changes }, expe
 
 async function composeMusic({ project, performance, scene, expectedRevision }, adapters, ctx) {
   if (performance && scene !== undefined) P.fail('INVALID_ARGUMENT', 'Choose either performance or scene');
-  if (performance) return C.applyGuzhengPerformance(project, { scope: performance.scope, expectedRevision }, { planGuzheng: adapters.planGuzheng });
+  if (performance) {
+    // Client snapshots carry technique annotations. Verification requires an independent trusted host record.
+    return C.applyGuzhengPerformance(project, { scope: performance.scope, expectedRevision }, { planGuzheng: adapters.planGuzheng });
+  }
   if (expectedRevision !== undefined && expectedRevision !== project.revision) {
     P.fail('REVISION_CONFLICT', 'Expected ' + expectedRevision + ', current ' + project.revision);
   }
@@ -108,7 +96,7 @@ export function createServer(adapters = {}) {
   register('set_macros', 'Set four macro knob values. Macro mappings are edited through set_track.patch.', obj({ project: S.Project, values: z.array(z.number().min(0).max(1)).length(4), index: S.Index }), a => wrapProject(P.setParameters(a.project, Object.fromEntries(a.values.map((v, i) => ['macro' + (i + 1), v])), a.index)));
   register('set_track', 'Edit a track patch, notes, automation, gain, pan or mute. Set instrument to guzheng-21 to opt in. If events are supplied they replace the track events; give each guzheng note a unique ID and mark authored techniques with source user or score and the intended protected flag.', obj({ project: S.Project, index: S.Index, changes: S.Track.partial().strict(), expectedRevision: z.number().int().optional() }), a => wrapProject(setMcpTrack(a)));
   register('add_track', 'Add a synth/percussion/texture or explicit guzheng-21 track to the multi-part composition, up to eight tracks.', obj({ project: S.Project, track: S.Track }), a => {
-    if (a.track.instrument) checkAuthoredEvents(a.track.events);
+    if (a.track.instrument) validateAuthoredGuzhengEvents(a.track.events);
     return wrapProject(P.addTrack(a.project, a.track));
   });
   register('remove_track', 'Remove one track from the returned copy; input project stays available for undo.', obj({ project: S.Project, index: S.Index }), a => wrapProject(P.edited(a.project, p => { P.track(p, a.index); p.tracks.splice(a.index, 1); })));
@@ -155,13 +143,16 @@ export function createServer(adapters = {}) {
   register('design_timbre', 'Design a 3-layer pop-ready timbre from 28 curated archetypes, 13 styles, and 7 qualitative sliders (warmth, air, punch, width, vintage, motion, space) with calibrated macros; writes onto an existing track or creates a playable audition project.', S.DesignTimbre, a => TE.designTimbre(a));
   register('layer_timbre', 'Add a semantic synth layer (air_shimmer, sub_anchor, attack_transient, velvet_pad, fm_bell_top, vocal_breath, analog_body, octave_sparkle) into an unused engine slot with automatic loudness compensation.', S.LayerTimbre, a => TE.layerTimbre(a));
   register('polish_timbre', 'Apply mix-engineer finishing (pop_gloss, warm_analog, intimate_ballad, club_punch, ethereal_wide): HPF cleanup, eq.bassmono phase lock, 2.5-5 kHz harshness trim, eq.air sheen, compression and loudness calibration.', S.PolishTimbre, (a, ctx) => TE.polishTimbre(a, adapters.calibrateTimbre ? (patch, opts) => adapters.calibrateTimbre(patch, opts, ctx) : undefined));
-  register('inspect_timbre', 'Inspect a track or patch for timbre quality, mix hazards, spectral bands, LUFS/true peak and macro safety (acoustic rendering on Node, pure static structural audit on Cloudflare Worker).', S.InspectTimbre, async (a, ctx) => {
+  register('inspect_timbre', 'Inspect synth timbre, mix hazards, spectral bands, LUFS/true peak and macro safety (acoustic on Node, static on Cloudflare Worker). Track event measurement is unavailable for guzheng-21. With useTrackEvents=false, inspect the stored synth patch.', S.InspectTimbre, async (a, ctx) => {
     const hasProject = a.project !== undefined, hasPatch = a.patch !== undefined;
     if (hasProject === hasPatch) P.fail('INVALID_ARGUMENT', 'Provide exactly one of project or patch');
     let targetPatch, events = null, globals = null, trackGain = 0, inferredRole;
     if (hasProject) {
       P.validateProject(a.project);
       const tr = P.track(a.project, a.index);
+      if (a.useTrackEvents && tr.instrument?.id === GUZHENG_21.id) {
+        P.fail('GUZHENG_TIMBRE_INSPECTION_UNAVAILABLE', 'Acoustic inspection of guzheng-21 track events requires a dedicated measurement backend. Set useTrackEvents=false to inspect the stored synth patch.');
+      }
       targetPatch = tr.patch;
       events = tr.events;
       globals = a.project.globals;

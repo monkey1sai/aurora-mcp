@@ -57,7 +57,7 @@ const GuzhengFields = z.object({
   harmonic: technique(z.object({ partial: i(2, 8) }).strict()),
   arpeggio: technique(z.object({ group: GuzhengId, order: i(0, 127) }).strict()),
   voice: technique(z.enum(GUZHENG_VOICES)),
-}).strict().describe('Each technique has an explicit value, source and protected flag. Protected values are locked during performance planning.');
+}).strict().describe('Each technique has an explicit value, source and protected flag. Performance planning preserves authored user and score values regardless of the protected flag.');
 const NoteEvent = z.object({
   beat, type: z.literal('on'), note: i(0, 127), vel: n(0.01, 1), dur: n(0.001, 720),
   id: GuzhengId.optional(), guzheng: GuzhengFields.optional(),
@@ -86,7 +86,8 @@ const GuzhengScope = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('note'), trackIndex: i(0, 7), eventId: GuzhengId }).strict(),
 ]);
 export const Compose = ProjectInput.extend({
-  performance: z.object({ scope: GuzhengScope.optional() }).strict().optional(),
+  performance: z.object({ scope: GuzhengScope.optional() }).strict()
+    .describe('Fill missing techniques on a score, section or note. Use explicit notation edits to replace existing fields in a client-owned project.').optional(),
   scene: z.string().min(1).max(500).refine(scene => scene.trim().length > 0).optional(),
   expectedRevision: i(0, 1000000).optional(),
 });
