@@ -1,6 +1,7 @@
 // Shared portable contract for MCP, browser studio and offline rendering.
 import { PARAMS, PARAM_BY_ID, DEFAULTS, SCALES } from '../dsp/params.js';
 import { PRESETS, CATEGORIES } from '../presets/index.js';
+import { GUZHENG_21, guzhengKeys, validateGuzhengFields, validateGuzhengId, validateGuzhengInstrument, withGuzhengEventIds } from './guzheng/contract/score.js';
 export const VERSION = '1.0.0';
 export const LIMITS = Object.freeze({ seconds: 180, sampleRate: 48000, tracks: 8, events: 8192, automation: 4096, jsonBytes: 1500000, outputBytes: 52000000 });
 /** Studio browser render budget in seconds: 3 s of work per planned audio second, 60 s – 10 min (a fixed 60 s could not finish long multi-part jobs). */
@@ -69,11 +70,25 @@ export function axesWithDefaults(input = {}) {
   text(t.preset, 'timbre.preset'); for (const k of ['brightness', 'space', 'width']) bounded(t[k], 0, 1, 'timbre.' + k); bounded(t.attack, 0.001, 5, 'timbre.attack'); bounded(t.release, 0.01, 8, 'timbre.release');
   return out;
 }
-export function validateEvent(e, beats) {
+const EVENT_FIELDS = {
+  on: ['note', 'vel', 'dur', 'id', 'guzheng'],
+  param: ['id', 'value'], params: ['values'], macro: ['index', 'value'], ctrl: ['kind', 'value'],
+  ramp: ['id', 'to', 'beats'], 'ramp-macro': ['index', 'to', 'beats'],
+};
+export function validateEvent(e, beats, instrument) {
+  object(e, 'event');
   const on = e.type === 'on';
-  keys(e, on ? ['beat', 'type', 'note', 'vel', 'dur'] : ['beat', 'type', 'id', 'value', 'index', 'kind', 'values', 'to', 'beats'], 'event');
+  if (instrument) {
+    choice(e.type, Object.keys(EVENT_FIELDS), 'event.type');
+    guzhengKeys(e, ['beat', 'type', ...EVENT_FIELDS[e.type]], 'event');
+  }
+  else keys(e, on ? ['beat', 'type', 'note', 'vel', 'dur'] : ['beat', 'type', 'id', 'value', 'index', 'kind', 'values', 'to', 'beats'], 'event');
   bounded(e.beat, 0, beats, 'event.beat'); choice(e.type, ['on', 'param', 'params', 'macro', 'ctrl', 'ramp', 'ramp-macro'], 'event.type');
   if (on) { bounded(e.note, 0, 127, 'event.note', true); bounded(e.vel, 0.01, 1, 'event.vel'); bounded(e.dur, 0.001, beats, 'event.dur'); if (e.beat + e.dur > beats + 1e-6) fail('INVALID_ARGUMENT', 'Note exceeds project length'); }
+  if (on && instrument) {
+    validateGuzhengId(e.id, 'event.id');
+    if (e.guzheng !== undefined) validateGuzhengFields(e.guzheng, e.dur);
+  }
   if (e.type === 'param') validateParams({ [e.id]: e.value }, 'patch');
   if (e.type === 'params') validateParams(e.values, 'patch');
   if (e.type === 'macro') { bounded(e.index, 0, 3, 'event.index', true); bounded(e.value, 0, 1, 'event.value'); }
@@ -96,26 +111,50 @@ export function validateProject(p) {
   if (!Array.isArray(p.tracks) || !p.tracks.length || p.tracks.length > LIMITS.tracks) fail('RESOURCE_LIMIT', 'Expected 1..8 tracks');
   let events = 0, automation = 0;
   p.tracks.forEach(t => {
-    keys(t, ['name', 'role', 'patch', 'gain', 'pan', 'mute', 'events'], 'track'); text(t.name, 'track.name'); text(t.role, 'track.role'); validatePatch(t.patch); bounded(t.gain, -60, 6, 'gain'); bounded(t.pan, -1, 1, 'pan'); bool(t.mute, 'mute');
+    keys(t, ['name', 'role', 'patch', 'gain', 'pan', 'mute', 'events', 'instrument'], 'track'); text(t.name, 'track.name'); text(t.role, 'track.role'); validatePatch(t.patch); bounded(t.gain, -60, 6, 'gain'); bounded(t.pan, -1, 1, 'pan'); bool(t.mute, 'mute');
+    if (t.instrument !== undefined) validateGuzhengInstrument(t.instrument);
     if (!Array.isArray(t.events)) fail('INVALID_ARGUMENT', 'track.events must be array');
     events += t.events.length; if (events > LIMITS.events) fail('RESOURCE_LIMIT', 'Maximum 8192 events');
-    for (const e of t.events) { validateEvent(e, p.lengthBeats); if (e.type !== 'on') automation++; }
+    const noteIds = t.instrument ? new Set() : null;
+    for (const e of t.events) {
+      validateEvent(e, p.lengthBeats, t.instrument);
+      if (e.type !== 'on') automation++;
+      else if (noteIds) {
+        if (noteIds.has(e.id)) fail('INVALID_ARGUMENT', 'Duplicate guzheng note id on one track');
+        noteIds.add(e.id);
+      }
+    }
   });
+  if (p.provenance !== undefined && p.tracks.some(t => t.instrument)) {
+    guzhengKeys(p.provenance, ['engine', 'source'], 'project.provenance');
+    text(p.provenance.engine, 'project.provenance.engine', 300);
+    text(p.provenance.source, 'project.provenance.source', 300);
+  }
   if (automation > LIMITS.automation) fail('RESOURCE_LIMIT', 'Maximum 4096 automation events');
   if (new TextEncoder().encode(JSON.stringify(p)).length > LIMITS.jsonBytes) fail('RESOURCE_LIMIT', 'Project JSON exceeds byte limit');
   return p;
 }
-export function createProject({ title = 'Untitled Aurora', kind = 'music', seed = 42, axes = {}, patch } = {}) {
+export function createProject({ title = 'Untitled Aurora', kind = 'music', seed = 42, axes = {}, patch, instrument } = {}) {
   const a = axesWithDefaults(axes), r = a.rhythm, t = a.timbre;
   const source = patch ? validatePatch(copy(patch)) : patchFromPreset(t.preset);
   if (!patch) source.params = { ...source.params, 'filter.cutoff': 120 * (16000 / 120) ** t.brightness, 'aenv.a': t.attack, 'aenv.r': t.release, 'voice.spread': t.width, 'reverb.on': t.space > 0, 'reverb.mix': t.space * 0.5 };
-  return validateProject({ version: VERSION, title, kind, seed, axes: a, globals: { 'global.bpm': r.bpm, 'master.volume': -6, 'scale.root': a.harmony.root, 'scale.type': 'off' }, lengthBeats: r.bars * 4, tracks: [{ name: source.name || 'Main', role: kind === 'music' ? 'lead' : 'fx', patch: source, gain: 0, pan: 0, mute: false, events: [] }], revision: 0, provenance: { engine: 'aurora-synth', source: 'pixbvr/aurora-synth@aa204456' } });
+  if (instrument !== undefined) validateGuzhengInstrument(instrument);
+  return validateProject({ version: VERSION, title, kind, seed, axes: a, globals: { 'global.bpm': r.bpm, 'master.volume': -6, 'scale.root': a.harmony.root, 'scale.type': 'off' }, lengthBeats: r.bars * 4, tracks: [{ name: source.name || 'Main', role: kind === 'music' ? 'lead' : 'fx', patch: source, gain: 0, pan: 0, mute: false, events: [], ...(instrument === undefined ? {} : { instrument: { ...GUZHENG_21 } }) }], revision: 0, provenance: { engine: 'aurora-synth', source: 'pixbvr/aurora-synth@aa204456' } });
 }
 export function edited(project, fn, expectedRevision) {
   validateProject(project); if (expectedRevision !== undefined && expectedRevision !== project.revision) fail('REVISION_CONFLICT', 'Expected ' + expectedRevision + ', current ' + project.revision);
   const p = copy(project); fn(p); p.revision++; return validateProject(p);
 }
 export function track(p, i = 0) { bounded(i, 0, p.tracks.length - 1, 'track', true); return p.tracks[i]; }
+/** Opt in explicitly without changing the existing notes, timing, patch or other tracks. */
+export function enableGuzheng(project, index = 0, expectedRevision) {
+  return edited(project, p => {
+    const t = track(p, index);
+    if (t.instrument) fail('INVALID_ARGUMENT', 'Track already uses guzheng-21');
+    t.instrument = { ...GUZHENG_21 };
+    t.events = withGuzhengEventIds(t.events);
+  }, expectedRevision);
+}
 export function setParameters(project, values, index = 0, expectedRevision) {
   validateParams(values); return edited(project, p => { const t = track(p, index); for (const [id, v] of Object.entries(values)) (PARAM_BY_ID[id].scope === 'global' ? p.globals : t.patch.params)[id] = v; }, expectedRevision);
 }

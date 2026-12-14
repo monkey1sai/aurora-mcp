@@ -1,6 +1,7 @@
-import { Synth, renderOffline } from '../dsp/synth.js';
+import { renderOffline } from '../dsp/synth.js';
 import { Ensemble, SafetyBus } from '../dsp/ensemble.js';
-import { validateProject, LIMITS, bounded, choice, fail } from './project.js';
+import { validateProject, LIMITS, bounded, choice, copy, fail } from './project.js';
+import { guzhengPerformancePlan } from './guzheng/contract/performance.js';
 export function renderPlan(project, options = {}) {
   validateProject(project);
   for (const k of Object.keys(options)) if (!['sampleRate', 'tailSeconds', 'bitDepth', 'loop', 'fadeSeconds', 'normalize'].includes(k)) fail('INVALID_ARGUMENT', 'Unknown render option ' + k);
@@ -28,11 +29,12 @@ export function timedEvents(events, bpm) {
 export const sequencerEvents = events => events.flatMap(e => e.type === 'params' ? Object.entries(e.values).map(([id, value]) => ({ beat: e.beat, type: 'param', id, value })) : [e]);
 export function songForProject(p) {
   validateProject(p);
+  if (p.tracks.some(t => t.instrument)) fail('GUZHENG_RENDER_UNAVAILABLE', 'Guzheng-21 requires its own renderer');
   return { id: 'mcp-project', title: p.title, bpm: p.globals['global.bpm'], lengthBeats: p.lengthBeats, loop: false,
     parts: p.tracks.map(t => ({ name: t.name, role: t.role, patch: { ...t.patch, params: { ...t.patch.params, 'scale.root': p.globals['scale.root'] ?? 0, 'scale.type': p.globals['scale.type'] ?? 'off' } }, gain: t.gain, pan: t.pan, mute: t.mute, events: sequencerEvents(t.events) })) };
 }
-export function renderProject(project, options = {}) {
-  const plan = renderPlan(project, options), sr = plan.sampleRate, started = performance.now();
+function renderLegacy(project, plan) {
+  const sr = plan.sampleRate;
   let L, R, synth, ensemble, lastActive = 0;
   if (project.tracks.length === 1) {
     const t = project.tracks[0], patch = { ...t.patch, params: { ...t.patch.params, ...project.globals } };
@@ -56,6 +58,44 @@ export function renderProject(project, options = {}) {
     }
     lastActive = ensemble.getState().parts.reduce((n, t) => n + (t.notes?.length || 0), 0);
   }
+  return { L, R, lastActive };
+}
+
+function renderWithGuzheng(project, plan, renderGuzhengTrack) {
+  if (typeof renderGuzhengTrack !== 'function') fail('GUZHENG_RENDER_UNAVAILABLE', 'The guzheng-21 sample renderer is not installed');
+  const { tracks, seed, bpm, lengthBeats } = guzhengPerformancePlan(project);
+  const legacyTracks = project.tracks.filter(t => !t.instrument);
+  const mix = legacyTracks.length ? renderLegacy({ ...project, tracks: legacyTracks }, plan)
+    : { L: new Float32Array(plan.frames), R: new Float32Array(plan.frames), lastActive: 0 };
+  for (const trackPlan of tracks) {
+    const t = project.tracks[trackPlan.trackIndex];
+    if (t.mute) continue;
+    const automation = copy(t.events.filter(event => event.type !== 'on'));
+    const result = renderGuzhengTrack({ track: trackPlan, automation, plan: { ...plan }, seed, bpm, lengthBeats });
+    if (!(result?.L instanceof Float32Array) || !(result.R instanceof Float32Array)
+      || result.L.length !== plan.frames || result.R.length !== plan.frames) {
+      fail('INVALID_AUDIO', 'Guzheng-21 renderer must return two Float32Array channels at the planned frame count');
+    }
+    const gain = 10 ** ((t.gain + (project.globals['master.volume'] ?? -3)) / 20);
+    const gainL = gain * (t.pan > 0 ? Math.cos(t.pan * Math.PI / 2) : 1);
+    const gainR = gain * (t.pan < 0 ? Math.cos(-t.pan * Math.PI / 2) : 1);
+    for (let i = 0; i < plan.frames; i++) {
+      mix.L[i] += result.L[i] * gainL;
+      mix.R[i] += result.R[i] * gainR;
+    }
+    mix.lastActive += bounded(result.lastActive ?? 0, 0, LIMITS.events, 'guzheng.lastActive', true);
+  }
+  return mix;
+}
+
+/**
+ * A host loads the sample backend before rendering and passes a synchronous renderGuzhengTrack callback.
+ * It returns dry, unscaled { L, R, lastActive? }; provider data stays in the host's closure.
+ */
+export function renderProject(project, options = {}, { renderGuzhengTrack } = {}) {
+  const plan = renderPlan(project, options), sr = plan.sampleRate, started = performance.now();
+  const modern = project.tracks.some(t => t.instrument);
+  const { L, R, lastActive } = modern ? renderWithGuzheng(project, plan, renderGuzhengTrack) : renderLegacy(project, plan);
   let peak = 0, energy = 0, tailPeak = 0; const tailStart = Math.max(0, L.length - Math.round(sr * 0.02));
   for (let i = 0; i < L.length; i++) {
     if (!Number.isFinite(L[i]) || !Number.isFinite(R[i])) fail('NONFINITE_AUDIO', 'DSP generated nonfinite audio');
@@ -77,7 +117,7 @@ export function renderProject(project, options = {}) {
   if (peak < 0.00001) warnings.push('SILENT_OUTPUT: inspect notes, envelopes, source levels and track mute');
   if (gain > 1) warnings.push('LEVEL_RAISED: quiet output raised by ' + (20 * Math.log10(gain)).toFixed(1) + ' dB; set normalize false to keep the original level');
   if (gain < 1) warnings.push('PEAK_ATTENUATED: output gain reduced to -0.3 dBFS ceiling');
-  return { L, R, plan, metrics: { peakDbFS: 20 * Math.log10(Math.max(1e-12, peak * gain)), rmsDbFS: 10 * Math.log10(Math.max(1e-24, energy / L.length * gain ** 2)), renderMs: performance.now() - started, frames: L.length, sampleRate: sr, seconds: plan.seconds, tracks: project.tracks.length, seed: project.seed, engineVersion: project.provenance?.source || 'aurora-synth', warnings } };
+  return { L, R, plan, metrics: { peakDbFS: 20 * Math.log10(Math.max(1e-12, peak * gain)), rmsDbFS: 10 * Math.log10(Math.max(1e-24, energy / L.length * gain ** 2)), renderMs: performance.now() - started, frames: L.length, sampleRate: sr, seconds: plan.seconds, tracks: project.tracks.length, seed: project.seed, engineVersion: project.provenance?.source || 'aurora-synth', ...(modern ? { instrument: 'guzheng-21', instrumentContractVersion: 1 } : {}), warnings } };
 }
 // Uint8Array/DataView WAV core works in browsers, Node and Workers.
 export function encodePcmWav(L, R, sr, bitDepth = 24) {
