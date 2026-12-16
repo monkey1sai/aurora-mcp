@@ -81,6 +81,11 @@ async function findRecord(txn, hash) {
   return (await txn.get('key:' + hash)) || null;
 }
 
+async function activeRecord(txn, hash) {
+  const record = await findRecord(txn, hash);
+  return record?.status === 'active' ? record : null;
+}
+
 // Hashing is not a storage operation, so it must finish before the first transactional read.
 async function newKey() {
   const key = generateKey();
@@ -89,8 +94,8 @@ async function newKey() {
 
 const ROUTES = {
   async '/verify'(txn, { hash }) {
-    const rec = await findRecord(txn, hash);
-    if (!rec || rec.status !== 'active') return json({ error: 'KEY_INVALID' }, 401);
+    const rec = await activeRecord(txn, hash);
+    if (!rec) return json({ error: 'KEY_INVALID' }, 401);
     if (rec.kind === 'buyer') {
       const u = await usageFor(txn, hash);
       if (u.requests >= BUYER_DAILY_REQUESTS) return json({ error: 'KEY_DAILY_REQUESTS' }, 429);
@@ -101,8 +106,8 @@ const ROUTES = {
   },
 
   async '/reserve-job'(txn, { hash }) {
-    const rec = await findRecord(txn, hash);
-    if (!rec || rec.status !== 'active') return json({ error: 'KEY_INVALID' }, 401);
+    const rec = await activeRecord(txn, hash);
+    if (!rec) return json({ error: 'KEY_INVALID' }, 401);
     if (rec.kind === 'buyer') {
       const u = await usageFor(txn, hash);
       if (u.jobs >= BUYER_DAILY_JOBS) return json({ error: 'KEY_DAILY_JOBS' }, 429);
@@ -110,6 +115,19 @@ const ROUTES = {
       await txn.put('usage:' + hash, u);
     }
     return json({ ok: true });
+  },
+
+  // Reached only through the application-owned KEYS binding. Leave usage and alarms untouched.
+  async '/revalidate-guzheng'(txn, { hash }) {
+    const rejected = () => json({ error: 'KEY_INVALID' }, 401);
+    if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) return rejected();
+    const rec = await activeRecord(txn, hash);
+    if (!rec || (rec.expiresAt !== undefined && (!Number.isSafeInteger(rec.expiresAt) || rec.expiresAt <= Date.now()))) {
+      return rejected();
+    }
+    const index = rec.kind === 'buyer' && isText(rec.orderId) ? 'order:' + rec.orderId
+      : rec.kind === 'owner' && rec.orderId === null ? 'owner' : null;
+    return index && await txn.get(index) === hash ? json({ ok: true }) : rejected();
   },
 
   async '/issue'(txn, { orderId, email, source }) {
