@@ -4,6 +4,7 @@ import {
 } from '../contract/score.js';
 import { guzhengPerformancePlan } from '../contract/performance.js';
 import { solveGuzheng } from './solver.js';
+import { DAMP_SECONDS } from './physical.js';
 
 // A chord's beat remains the written beat. Spread attacks on a private playback
 // copy only, so retries, reads and partial edits never accumulate delays.
@@ -28,9 +29,9 @@ export function spreadChords(project) {
   return validateProject(playback);
 }
 
-export function buyerConflicts(project) {
+export function buyerConflicts(project, options) {
   const plan = guzhengPerformancePlan(spreadChords(project));
-  return solveGuzheng(plan).conflicts;
+  return solveGuzheng(plan, undefined, undefined, options).conflicts;
 }
 
 // The DSP otherwise picks the nearest string, which may be higher than a
@@ -97,9 +98,15 @@ export function writeBuyerNotes(snapshot, notes) {
   }
   validateAuthoredGuzhengEvents(events, track.events);
   const project = setTrack(snapshot, 0, { events }, snapshot.revision);
-  const conflicts = buyerConflicts(project);
+  const conflicts = buyerConflicts(project, { detailed: true });
   if (conflicts.length) {
-    const { eventId, code, action, remedies } = conflicts[0];
+    const { eventId, code, action, remedies, previousId, string } = conflicts[0];
+    if (code === 'string-busy') {
+      // Two 64-character IDs plus this guidance must fit the 300-character
+      // buyer work error envelope.
+      fail('GUZHENG_UNPLAYABLE', `${eventId}.${action}: string-busy on string ${string} with earlier ${previousId}. ` +
+        `Set earlier techniques.damp at least ${DAMP_SECONDS} s before next pluck or press, or change string.`);
+    }
     fail('GUZHENG_UNPLAYABLE', eventId + '.' + (action === 'play' ? 'beat/techniques' : action) +
       ': ' + code + '. ' + remedies.join(' or ') + (code === 'unplayable-pitch'
         ? '. Check note, string, bend and vibrato depth against open pitch + 0..300 cents' : ''));

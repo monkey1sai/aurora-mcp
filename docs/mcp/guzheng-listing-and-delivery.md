@@ -431,14 +431,15 @@ curl.exe -s -i https://guzheng-mcp.xshiujj.workers.dev/admin/api/list
         "workId": "<作品編號>",
         "expectedRevision": 0,
         "notes": [
-          {"id":"a","note":62,"beat":0,"dur":1,"vel":0.7,"techniques":{"string":11,"tremolo":{"rateHz":8}}},
-          {"id":"b","note":69,"beat":2,"dur":1,"vel":0.6,"techniques":{"string":8,"bend":{"points":[{"offsetBeats":0.6,"cents":100}]}}}
+          {"id":"first","note":62,"beat":0,"dur":0.6,"vel":0.7,"techniques":{"string":11,"damp":{"offsetBeats":0.5,"hand":"left"}}},
+          {"id":"next","note":62,"beat":2,"dur":1,"vel":0.7,"techniques":{"string":11,"bend":{"points":[{"offsetBeats":0.5,"cents":100}]}}}
         ]
       }
       ```
 
    2. 以 `validate_project` 傳入 `{"workId":"<作品編號>","readScore":true}` 可讀回目前的譜與版次。技法在 `project.tracks[0].events[].guzheng`，每個欄位有值、來源和保護狀態。若舊作回 `GUZHENG_ORIGINAL_REQUIRED`，請以 `compose_music` 傳入 `workId`、`restoreScore:true`、`expectedRevision` 與當時最後收到的完整 `project`。舊資料只存摘要，無原譜無法還原。通過身分、版次及雜湊核對才補存，版次維持原值。舊操作帶原譜也能照常使用。
-   3. 局部改奏仍用 `compose_music`。例如把 `notes` 換成 `[{"id":"a","techniques":{"pluck":"soft"}}]` 並帶最新版次。相同 ID 只改指定欄位，技法給 `null` 即移除。新 ID 需完整音符。伺服器將整批送入求解器，一次成功只寫一次且版次加一。版次過期、輸入錯誤、無法演奏都不寫入。請按訊息調整指定音的音高、技法或時間後再送。琶音各音用同拍與同一組名，`order` 從 0 起，每級延後 0.15 拍，請預留延遲和音長。
+      **同弦餘音**會持續 4.5 秒，音長結束後仍可能在響。這段時間內再用同一弦，前後任一音有按滑、揉弦或需按弦的非空弦音高，就要像範例一樣在前音加 `techniques.damp`。從前音起算，`offsetBeats` 不得超過音長。止音後到下一次撥弦或按弦，取較早者，至少留 0.24 秒。非空弦音高或第 0 拍就開始的按滑會提前 0.065 秒按弦。秒數乘以 BPM 再除以 60 即為拍數。若出現 `string-busy`，請依訊息中的前音 ID 和弦號調整止音，或拉開時間、改弦。
+   3. 局部改奏仍用 `compose_music`。例如把 `notes` 換成 `[{"id":"first","techniques":{"pluck":"soft"}}]` 並帶最新版次。相同 ID 只改指定欄位，技法給 `null` 即移除。新 ID 需完整音符。伺服器將整批送入求解器，一次成功只寫一次且版次加一。版次過期、輸入錯誤、無法演奏都不寫入。請按訊息調整指定音的音高、技法或時間後再送。琶音各音用同拍與同一組名，`order` 從 0 起，每級延後 0.15 拍，請預留延遲和音長。
    4. 用最新的 `workId`、原樣 `project` 與相同 `options` 先呼叫 `validate_project` 確認 `conflicts` 為空，再呼叫 `render_audio`。兩者都依 `renderLimits` 檢查含尾音的總長，超限不扣渲染次數。寫譜與讀譜各算一次請求。每日每把金鑰 500 次請求、10 次渲染，UTC 零點重設，音檔保留一小時。
 
 8. 試作一首。對 AI 說：

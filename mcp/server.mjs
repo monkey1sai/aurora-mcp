@@ -10,6 +10,7 @@ import { inspectTimbreStatic } from '../src/creation/timbre-analysis.js';
 import { renderPlan } from '../src/creation/render.js';
 import { GUZHENG_21_TUNING } from '../src/creation/guzheng/contract/score.js';
 import { ARPEGGIO_STEP } from '../src/creation/guzheng/performance/buyer-score.js';
+import { DAMP_SECONDS, PREPRESS_SECONDS, RING_SECONDS } from '../src/creation/guzheng/performance/physical.js';
 const obj = fields => z.object(fields).strict();
 const reply = (status, data) => ({ content: [{ type: 'text', text: JSON.stringify({ status, data }) }], structuredContent: { status, data } });
 const wrapProject = p => ({ project: p });
@@ -162,7 +163,13 @@ export function createGuzhengServer(adapters = {}) {
       (a.notes !== undefined || a.project !== undefined) &&
       (!(a.notes || a.restoreScore) || a.expectedRevision !== undefined),
     'Choose notes, restoreScore, scene or performance. Supply expectedRevision for notes and restoreScore, and project except for notes.');
+  const sameString = `A plucked string rings for ${RING_SECONDS} s, even after dur. If either of two notes on that string needs pressure (bend, vibrato or non-open pitch) during this time, set techniques.damp on the earlier note, e.g. {"offsetBeats":0.5,"hand":"left"}. Allow at least ${DAMP_SECONDS} s from damping to the next pluck or press, whichever comes first. A non-open pitch or bend starting at offset 0 needs pressure ${PREPRESS_SECONDS} s before the pluck. Measure offsetBeats from the earlier onset, within its dur. Convert seconds to beats with seconds × bpm / 60. If too close, space the notes out or change string.`;
+  const sameStringExample = [
+    { id: 'first', note: 62, beat: 0, dur: 0.6, vel: 0.7, techniques: { string: 11, damp: { offsetBeats: 0.5, hand: 'left' } } },
+    { id: 'next', note: 62, beat: 2, dur: 1, vel: 0.7, techniques: { string: 11, bend: { points: [{ offsetBeats: 0.5, cents: 100 }] } } },
+  ];
   const writing = {
+    sameString, sameStringExample,
     create: { tool: 'create_project', arguments: { axes: { rhythm: { bpm: 60, bars: 8 } } } },
     write: { tool: 'compose_music', arguments: { workId: '<workId>', expectedRevision: 0,
       notes: [{ id: 'n1', note: 62, beat: 0, dur: 1, vel: 0.7, techniques: { string: 11, tremolo: { rateHz: 8 } } }] } },
@@ -194,7 +201,8 @@ export function createGuzhengServer(adapters = {}) {
     (input, ctx) => callWork('create', { project: P.createProject({ ...input, instrument: GUZHENG_21 }) }, ctx), false);
   register('resize_project', 'Set the length in beats of the current guzheng work.', S.GuzhengWorkResize.extend({ project }),
     (input, ctx) => callWork('resize', input, ctx), false);
-  register('compose_music', 'Write or patch notes by id with workId and expectedRevision. See get_capabilities.writing for technique constraints and legacy restoreScore. Alternatively send project with scene or performance. For note intent repeat trackIndex and eventId in scope and intent.', compose,
+  register('compose_music', 'Write or patch notes by id with workId and expectedRevision. See get_capabilities.writing for technique constraints and legacy restoreScore. Alternatively send project with scene or performance. For note intent repeat trackIndex and eventId in scope and intent. ' +
+    sameString + ' Example notes: ' + JSON.stringify(sameStringExample), compose,
     ({ scene, performance, notes, restoreScore, ...work }, ctx) => {
       if (notes) return callWork('writeNotes', { ...work, notes }, ctx);
       if (restoreScore) return callWork('restoreScore', work, ctx);

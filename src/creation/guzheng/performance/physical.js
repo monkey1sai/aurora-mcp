@@ -2,7 +2,8 @@ import { GUZHENG_21_TUNING as tuning } from '../contract/score.js';
 import { pluckVelocity } from '../../../dsp/guzheng/selection.js';
 
 export const RING_SECONDS = 4.5;
-const DAMP_SECONDS = 0.24;
+export const DAMP_SECONDS = 0.24;
+export const PREPRESS_SECONDS = 0.065;
 const EPSILON = 1e-8;
 const ATTACK = 0.032;
 const REACH = 4;
@@ -50,7 +51,7 @@ export function physicalEvent(event, f, spb) {
   if (pressed) {
     const onsetPressure = event.note !== tuning[string - 1] || f.bend?.points[0]?.offsetBeats === 0;
     const offset = f.vibrato && !f.bend && !onsetPressure ? f.vibrato.offsetBeats * spb : 0;
-    const at = onsetPressure ? start - 0.065 : start + offset;
+    const at = onsetPressure ? start - PREPRESS_SECONDS : start + offset;
     const end = Math.min(stop, dampAt);
     const action = f.bend ? 'bend' : f.vibrato ? 'vibrato' : 'string';
     if (end <= at) return { error: ['timing', action] };
@@ -116,23 +117,26 @@ function handConflict(first, second, same = false) {
   }
 }
 
-export function physicalConflict(first, second, dampers) {
+// A sweep can collide on a string other than its starting string.
+const busy = (action, string, detailed) => detailed ? ['string-busy', action, string] : ['string-busy', action];
+
+export function physicalConflict(first, second, dampers, detailed = false) {
   for (const a of first.strings) for (const b of second.strings) {
     if (a.number !== b.number) continue;
     const [past, next] = a.at <= b.at ? [a, b] : [b, a];
-    if (next.at < past.driven - EPSILON) return ['string-busy', 'string'];
+    if (next.at < past.driven - EPSILON) return busy('string', past.number, detailed);
     // Pressing a still-ringing string retunes the previous sound. A sounding but
     // unchanged open string can be retriggered without waiting out its decay.
     const retuneAt = Math.min(next.at, next.retuneAt);
     if ((past.press || next.press) && retuneAt < past.tail - EPSILON) {
       const damped = dampers.some(d => d.string === past.number && d.at >= past.driven - EPSILON &&
         d.at + DAMP_SECONDS <= retuneAt + EPSILON);
-      if (!damped) return ['string-busy', 'string'];
+      if (!damped) return busy('string', past.number, detailed);
     }
   }
   if (second.damp && first.strings.some(s => s.number === second.damp.string &&
-      s.at < second.damp.at && second.damp.at < s.driven - EPSILON)) return ['string-busy', 'damp'];
+      s.at < second.damp.at && second.damp.at < s.driven - EPSILON)) return busy('damp', second.damp.string, detailed);
   if (first.damp && second.strings.some(s => s.number === first.damp.string &&
-      s.at < first.damp.at && first.damp.at < s.driven - EPSILON)) return ['string-busy', 'damp'];
+      s.at < first.damp.at && first.damp.at < s.driven - EPSILON)) return busy('damp', first.damp.string, detailed);
   return handConflict(first.actions.right, second.actions.right) ?? handConflict(first.actions.left, second.actions.left);
 }
