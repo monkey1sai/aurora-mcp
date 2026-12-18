@@ -111,7 +111,7 @@ export function buyerVoiceBudget(playback, { sampleRate, frames, tailSeconds }) 
 // Reconstruct imported finger assignments without exposing the claimed
 // values to the solver. Recheck retained claims after edits, even when an
 // adjacent note (rather than the finger's own event) changed.
-function verifyBuyerFingers(project, groups, claims) {
+export function verifyBuyerFingers(project, groups, claims) {
   if (!claims.length) return [];
   const bare = copy(project);
   const events = new Map(bare.tracks[0].events.map(e => [e.id, e]));

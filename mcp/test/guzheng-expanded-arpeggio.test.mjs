@@ -115,3 +115,60 @@ test('solver reproduces imported fingers independently and refuses forged metada
   await write(1, [{ id: note.id, techniques: { hand: 'left' } }], undefined, 'INVALID_ARGUMENT');
   assert.deepEqual(await read(), saved);
 });
+
+const imported = (id, beat, note, string, finger, hand = 'right') => {
+  const user = value => ({ value, source: 'user', protected: false });
+  return { id, beat, note, vel: 0.51, dur: 0.4, notation: { string: user(string), hand: user(hand),
+    [hand + 'Finger']: { value: finger, source: 'inferred', protected: false } } };
+};
+
+function fingerChange(work, eventId, rightFinger) {
+  const scope = { kind: 'note', trackIndex: 0, eventId };
+  return { ...work, expectedRevision: work.project.revision, performance: { scope, intent: { ...scope, rightFinger } } };
+}
+
+test('arranging an imported finger permits further edits, additions and restoration without losing other claims', async t => {
+  const { service, write, read, call } = await setup(t);
+  const initial = [imported('chime', 0, 62, 11, 'thumb'), imported('echo', 1, 64, 10, 'index')];
+  const saved = (await write(0, initial)).data;
+  const change = fingerChange(saved, 'chime', 'index');
+  const result = await call('compose_music', change);
+  assert.equal(result.status, 'applied');
+  const changed = await read();
+  assert.equal(changed.project.revision, 2);
+  assert.equal(changed.project.tracks[0].events[0].guzheng.rightFinger.value, 'index');
+  const count = service.writes();
+  await call('compose_music', change, 'REVISION_CONFLICT');
+  await write(2, [{ id: 'echo', techniques: { hand: 'left' } }], undefined, 'INVALID_ARGUMENT');
+  await write(2, [{ ...initial[0], notation: { ...initial[0].notation, rightFinger: initial[1].notation.rightFinger } }], undefined, 'INVALID_ARGUMENT');
+  const forged = structuredClone(changed);
+  forged.project.tracks[0].events[0].guzheng.rightFinger.value = 'middle';
+  await call('compose_music', fingerChange(forged, 'chime', 'thumb'), 'REVISION_CONFLICT');
+  assert.equal(service.writes(), count);
+  assert.deepEqual(await read(), changed);
+  await write(2, [{ id: 'chime', vel: 0.65 }]);
+  await write(3, [{ id: 'far', note: 69, beat: 3, dur: 0.4, vel: 0.48, techniques: { string: 8 } }]);
+  await write(4, [{ id: 'chime', vel: 0.51 }]);
+  const again = await read();
+  assert.equal(again.project.tracks[0].events[0].guzheng.rightFinger.value, 'index');
+  assert.equal(again.project.tracks[0].events.length, 3);
+  assert.equal((await call('compose_music', fingerChange(again, 'chime', 'thumb'))).status, 'applied');
+  const restored = await read();
+  assert.equal(restored.project.revision, 6);
+  assert.deepEqual(restored.project.tracks[0].events.slice(0, 2), saved.project.tracks[0].events);
+});
+
+test('an otherwise legal finger change that invalidates another imported assignment is atomic', async t => {
+  const { service, write, read, call } = await setup(t);
+  // The fourth pluck would prefer thumb, but the first already uses it.
+  const chord = [imported('a', 0, 62, 11, 'thumb'), imported('b', 0, 54, 14, 'middle', 'left'),
+    imported('c', 0, 57, 13, 'thumb', 'left'), imported('d', 0, 64, 10, 'index')];
+  const work = (await write(0, chord)).data;
+  const count = service.writes();
+  const conflict = await call('compose_music', fingerChange(work, 'a', 'index'));
+  assert.equal(conflict.status, 'conflict');
+  const rejected = await call('compose_music', fingerChange(work, 'a', 'middle'), 'INVALID_ARGUMENT');
+  assert.match(rejected.data.message, /d\.rightFinger.*solver/);
+  assert.equal(service.writes(), count);
+  assert.deepEqual(await read(), work);
+});

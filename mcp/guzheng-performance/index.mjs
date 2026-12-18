@@ -4,7 +4,7 @@ import { GUZHENG_FIELDS, guzhengKeys, sameGuzhengValue, validateAuthoredGuzhengE
 import { applyGuzhengPerformance, guzhengPerformancePlan } from '../../src/creation/guzheng/contract/performance.js';
 import { solveGuzheng } from '../../src/creation/guzheng/performance/solver.js';
 import { composeGuzhengScene } from '../../src/creation/guzheng/performance/compose.js';
-import { expandedMembers, prepareBuyerNotes, spreadChords } from '../../src/creation/guzheng/performance/buyer-score.js';
+import { expandedMembers, prepareBuyerNotes, spreadChords, verifyBuyerFingers } from '../../src/creation/guzheng/performance/buyer-score.js';
 
 export { planGuzheng } from '../../src/creation/guzheng/performance/solver.js';
 export { composeGuzhengScene };
@@ -20,6 +20,7 @@ function canonicalJson(value) {
 
 const digest = project => createHash('sha256').update(canonicalJson(project)).digest('hex');
 const fieldKey = ({ trackIndex, eventId, field }) => JSON.stringify([trackIndex, eventId, field]);
+const claimKey = ([eventId, field]) => fieldKey({ trackIndex: 0, eventId, field });
 
 function inferredFields(project) {
   const fields = new Map();
@@ -100,7 +101,7 @@ export function createGuzhengWorkService({ storage, resolveCaller } = {}) {
           fail('REVISION_CONFLICT', 'Invalid guzheng successor revision');
         }
         const next = recordFor(callerId, result.project, fields);
-        if (nextNotation.groups.length || nextNotation.claims.length) {
+        if (nextNotation.groups.length || nextNotation.claims.length || nextNotation.assigned?.length) {
           expandedMembers(result.project, nextNotation.groups);
           next.notation = nextNotation;
           next.notationDigest = digest([workId, next.digest, nextNotation]);
@@ -130,9 +131,21 @@ export function createGuzhengWorkService({ storage, resolveCaller } = {}) {
       return onCurrent(request, ctx, (snapshot, trusted, tx, record, notation) => {
         const groups = replacement === undefined ? notation.groups : replacement;
         const { project, verified: claims } = prepareBuyerNotes(snapshot, changes, groups, notation.claims);
-        const verified = new Set(claims.map(([eventId, field]) => fieldKey({ trackIndex: 0, eventId, field })));
-        const fields = successorFields(project, trusted, key => verified.has(key));
-        return { result: { project }, fields, nextNotation: { groups, claims } };
+        const verified = new Set(claims.map(claimKey));
+        // A velocity-only edit cannot choose a finger. Renew evidence for
+        // an arranged import only if the prior exact assignment was trusted.
+        const assigned = new Set(notation.assigned);
+        const previous = assigned.size ? inferredFields(snapshot) : new Map();
+        const velocities = new Set(changes.filter(note => Object.keys(note).every(k => k === 'id' || k === 'vel')).map(note => note.id));
+        const fields = successorFields(project, trusted, (key, field) => {
+          if (verified.has(key)) return true;
+          const old = previous.get(key);
+          return assigned.has(key) && velocities.has(field.eventId) && old && verifyField(trusted, old) &&
+            sameGuzhengValue({ ...old, vel: field.vel }, field);
+        });
+        const active = new Map(fields);
+        const nextNotation = { groups, claims, assigned: [...assigned].filter(key => active.has(key)) };
+        return { result: { project }, fields, nextNotation };
       }, true);
     },
     async create({ project }, ctx) {
@@ -211,8 +224,23 @@ export function createGuzhengWorkService({ storage, resolveCaller } = {}) {
         });
         if (result.status !== 'applied' || result.conflicts.length) return { result };
         const before = inferredFields(snapshot);
-        const fields = successorFields(result.project, trusted, (key, field) => !sameGuzhengValue(before.get(key), field));
-        return { result, fields };
+        const issued = new Set();
+        const fields = successorFields(result.project, trusted, (key, field) => {
+          if (sameGuzhengValue(before.get(key), field)) return false;
+          issued.add(key);
+          return true;
+        });
+        // Only an applied solver change supersedes a declaration. Other
+        // imported fingers must still be reproducible with this new context.
+        const assigned = new Set(notation.assigned);
+        const remaining = notation.claims.filter(claim => {
+          const key = claimKey(claim);
+          if (!issued.has(key)) return true;
+          assigned.add(key);
+          return false;
+        });
+        const claims = verifyBuyerFingers(result.project, notation.groups, remaining);
+        return { result, fields, nextNotation: { groups: notation.groups, claims, assigned: [...assigned] } };
       });
     },
     resize({ lengthBeats, ...request }, ctx) {
