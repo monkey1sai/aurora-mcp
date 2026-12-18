@@ -56,7 +56,7 @@ test('natural suppresses a 14 kHz recording before downsampling to buyer rates',
   }
 });
 
-test('stereo room has the reference delays, fixed gain and no feedback across FFT blocks', () => {
+test('stereo room has the reference delays, -11 dB stereo RMS and no feedback across FFT blocks', () => {
   const sr = 48000, [l, r] = roomImpulse(sr);
   assert.equal(l.length, 87263);
   assert.equal(l.findIndex(x => x !== 0), 528);
@@ -65,11 +65,51 @@ test('stereo room has the reference delays, fixed gain and no feedback across FF
   assert.ok(Math.abs(r[863] + 0.04975007) < 1e-7);
   const at = 174850, L = new Float32Array(at + l.length + 128), R = new Float32Array(L.length);
   L[at] = R[at] = 1;
-  addRoom(L, R, sr);
+  const energy = a => a.reduce((sum, x) => sum + x * x, 0);
+  const expected = 10 ** (-11 / 20) * Math.sqrt(2 / (energy(l) + energy(r)));
+  assert.ok(Math.abs(addRoom(L, R, sr) - expected) < 1e-8);
   for (const [out, ir] of [[L, l], [R, r]]) {
     out[at] -= 1;
     for (let i = 0; i < out.length; i++) {
-      if (Math.abs(out[i] - (ir[i - at] ?? 0) * 0.0052) > 1e-7) assert.fail('room mismatch at ' + i);
+      if (Math.abs(out[i] - (ir[i - at] ?? 0) * expected) > 1e-7) assert.fail('room mismatch at ' + i);
     }
+  }
+  assert.ok(Math.abs(10 * Math.log10((energy(L) + energy(R)) / 2) + 11) < 1e-5);
+});
+
+test('natural room rejects nonfinite input and leaves silence or a missing wet window untouched', () => {
+  const l = new Float32Array(800), r = new Float32Array(800);
+  assert.equal(addRoom(l, r, 48000), 0);
+  l[799] = 0.5;
+  assert.equal(addRoom(l, r, 48000), 0);
+  assert.equal(l[799], 0.5);
+  r[799] = -0.5;
+  assert.equal(addRoom(l, r, 48000), 0);
+  l[0] = Infinity;
+  assert.throws(() => addRoom(l, r, 48000), { code: 'NONFINITE_AUDIO' });
+});
+
+test('natural quantizes scaled dry samples before cropping, then applies one room, gain and fade', () => {
+  const p = score([62]);
+  p.globals['master.volume'] = -6;
+  const sr = 48000, start = 1500, end = 4900;
+  const options = { voicing: 'natural', sampleRate: sr, normalize: true, fadeSeconds: 0.02 };
+  const dry = () => {
+    const l = new Float32Array(renderPlan(p, options).frames), r = new Float32Array(l.length);
+    l[50] = 0.8; // must not excite reflections inside the excerpt
+    l[start] = 0.07123456; r[start] = 0.03598765;
+    r[end - 481] = 0.04023456;
+    return { L: l, R: r };
+  };
+  const result = renderProject(p, options, { naturalWindow: { start, end }, renderGuzhengTrack: dry });
+  const { L, R } = dry();
+  const channels = [L, R].map(x => x.slice(start, end).map(v =>
+    Math.round(Math.fround(v * 10 ** (-6 / 20)) * 8388607) / 8388608));
+  const gain = addRoom(...channels, sr);
+  assert.equal(result.plan.wetGain, gain);
+  const scale = 0.891 / Math.max(...channels.map(x => Math.max(...x.map(Math.abs))));
+  for (const [index, channel] of channels.entries()) {
+    const expected = channel.map((x, i) => x * scale * Math.min(1, (channel.length - i - 1) / 959));
+    assert.deepEqual(index ? result.R : result.L, expected);
   }
 });

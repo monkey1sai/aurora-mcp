@@ -1,7 +1,6 @@
 import { GUZHENG_21_TUNING } from '../../creation/guzheng/contract/score.js';
 import { guzhengTrackVoices, midiHz, modeFitsRenderBand } from './voices.js';
 import { naturalRecording } from './selection.js';
-import { addRoom } from './room.js';
 
 const TAU = 2 * Math.PI;
 // Keep the coupled instrument at the previous voicing's integrated playback level.
@@ -219,7 +218,6 @@ export function guzhengRenderer(samples) {
       if (mixVoice(voice, full ? tails.get(id) : samples.get(id), sr, secondsPerBeat, L, R, full)) lastActive++;
     }
     if (voices.length) addResonance(L, R, sr);
-    if (full && voices.length) addRoom(L, R, sr);
     return { L, R, lastActive };
   };
 }

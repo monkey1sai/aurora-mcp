@@ -112,10 +112,23 @@ function fft(re, im, sine, inverse) {
   }
 }
 
+const invalidRoom = () => Object.assign(new Error('Nonfinite guzheng room signal'), { code: 'NONFINITE_AUDIO' });
+
 // Overlap-save. Pack both impulse responses into one complex FFT. Save
 // the dry history before mixing in-place, so no wet audio feeds back.
 export function addRoom(L, R, sampleRate) {
+  let dryEnergy = 0, onset = L.length;
+  for (let i = 0; i < L.length; i++) {
+    dryEnergy += L[i] ** 2 + R[i] ** 2;
+    if (onset === L.length && L[i] + R[i] !== 0) onset = i;
+  }
+  if (!Number.isFinite(dryEnergy)) throw invalidRoom();
+  if (!dryEnergy || onset === L.length) return 0;
   const [left, right] = roomImpulse(sampleRate);
+  // Do not amplify FFT roundoff when the excerpt ends before any
+  // reflection. Silence before the first arrival is exact in both passes.
+  const first = onset + Math.min(left.findIndex(x => x !== 0), right.findIndex(x => x !== 0));
+  if (first >= L.length) return 0;
   const history = new Float32Array(left.length - 1);
   const n = 2 ** Math.ceil(Math.log2(left.length * 2)), step = n - history.length;
   const sine = new Float32Array(3 * n / 4);
@@ -124,22 +137,40 @@ export function addRoom(L, R, sampleRate) {
   hr.set(left); hi.set(right);
   fft(hr, hi, sine, false);
   const re = new Float32Array(n), im = new Float32Array(n);
-  const gain = 0.0052 / n;
-  for (let start = 0; start < L.length; start += step) {
-    const count = Math.min(step, L.length - start);
-    re.set(history); re.fill(0, history.length + count); im.fill(0);
-    for (let i = 0; i < count; i++) re[history.length + i] = (L[start + i] + R[start + i]) / 2;
-    history.set(re.subarray(step));
-    fft(re, im, sine, false);
-    for (let i = 0; i < n; i++) {
-      const r = re[i] * hr[i] - im[i] * hi[i];
-      im[i] = re[i] * hi[i] + im[i] * hr[i];
-      re[i] = r;
+  // One pass measures the unscaled stereo response. The second repeats the
+  // convolution from silence and mixes with one gain for the entire window.
+  // The input block is saved before any dry samples are overwritten.
+  function convolve(gain) {
+    history.fill(0);
+    let wetEnergy = 0;
+    for (let start = 0; start < L.length; start += step) {
+      const count = Math.min(step, L.length - start);
+      re.set(history); re.fill(0, history.length + count); im.fill(0);
+      for (let i = 0; i < count; i++) re[history.length + i] = (L[start + i] + R[start + i]) / 2;
+      history.set(re.subarray(step));
+      fft(re, im, sine, false);
+      for (let i = 0; i < n; i++) {
+        const r = re[i] * hr[i] - im[i] * hi[i];
+        im[i] = re[i] * hi[i] + im[i] * hr[i];
+        re[i] = r;
+      }
+      fft(re, im, sine, true);
+      for (let i = Math.max(0, first - start); i < count; i++) {
+        const a = re[history.length + i] / n, b = im[history.length + i] / n;
+        if (gain === undefined) wetEnergy += a * a + b * b;
+        else {
+          L[start + i] += gain * a;
+          R[start + i] += gain * b;
+        }
+      }
     }
-    fft(re, im, sine, true);
-    for (let i = 0; i < count; i++) {
-      L[start + i] += gain * re[history.length + i];
-      R[start + i] += gain * im[history.length + i];
-    }
+    return wetEnergy;
   }
+  const wetEnergy = convolve();
+  if (!Number.isFinite(wetEnergy)) throw invalidRoom();
+  if (!wetEnergy) return 0;
+  const gain = 10 ** (-11 / 20) * Math.sqrt(dryEnergy / wetEnergy);
+  if (!Number.isFinite(gain)) throw invalidRoom();
+  convolve(gain);
+  return gain;
 }

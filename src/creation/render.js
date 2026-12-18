@@ -2,6 +2,7 @@ import { renderOffline } from '../dsp/synth.js';
 import { Ensemble, SafetyBus } from '../dsp/ensemble.js';
 import { validateProject, LIMITS, bounded, choice, copy, fail } from './project.js';
 import { guzhengPerformancePlan } from './guzheng/contract/performance.js';
+import { addRoom } from '../dsp/guzheng/room.js';
 export function renderPlan(project, options = {}) {
   validateProject(project);
   const guzheng = project.tracks.some(t => t.instrument?.id === 'guzheng-21');
@@ -102,10 +103,38 @@ function renderWithGuzheng(project, plan, renderGuzhengTrack) {
  * A host loads the sample backend before rendering and passes a synchronous renderGuzhengTrack callback.
  * It returns dry, unscaled { L, R, lastActive? }; provider data stays in the host's closure.
  */
-export function renderProject(project, options = {}, { renderGuzhengTrack } = {}) {
+export function renderProject(project, options = {}, { renderGuzhengTrack, naturalWindow } = {}) {
   const plan = renderPlan(project, options), sr = plan.sampleRate, started = performance.now();
   const modern = project.tracks.some(t => t.instrument);
-  const { L, R, lastActive } = modern ? renderWithGuzheng(project, plan, renderGuzhengTrack) : renderLegacy(project, plan);
+  let { L, R, lastActive } = modern ? renderWithGuzheng(project, plan, renderGuzhengTrack) : renderLegacy(project, plan);
+  if (plan.voicing === 'natural') {
+    // Match a 24-bit dry WAV round trip without retaining an intermediate
+    // WAV. Render the whole score before cropping, with no room pre-roll.
+    let dryPeak = 0;
+    for (let i = 0; i < L.length; i++) dryPeak = Math.max(dryPeak, Math.abs(L[i]), Math.abs(R[i]));
+    if (!Number.isFinite(dryPeak)) fail('NONFINITE_AUDIO', 'DSP generated nonfinite audio');
+    const dryGain = dryPeak > 0.966 ? 0.966 / dryPeak : 1;
+    for (const channel of [L, R]) {
+      for (let i = 0; i < channel.length; i++) {
+        channel[i] = Math.round(Math.fround(channel[i] * dryGain) * 8388607) / 8388608;
+      }
+    }
+    // Host-only excerpt for listening comparisons. Buyer jobs always use
+    // their entire planned window, including tail. Fade and normalize once.
+    if (naturalWindow) {
+      const start = bounded(naturalWindow.start, 0, plan.frames - 1, 'start', true);
+      const end = bounded(naturalWindow.end, start + 1, plan.frames, 'end', true);
+      L = L.subarray(start, end);
+      R = R.subarray(start, end);
+      if (end < plan.frames) lastActive = 0;
+      plan.frames = end - start;
+      plan.seconds = plan.frames / sr;
+      plan.bytes = 44 + plan.frames * 2 * plan.bitDepth / 8;
+      plan.contentSeconds = Math.max(0, Math.min(plan.seconds, plan.contentSeconds - start / sr));
+      plan.tailSeconds = plan.seconds - plan.contentSeconds;
+    }
+    plan.wetGain = addRoom(L, R, sr);
+  }
   let peak = 0, energy = 0, tailPeak = 0; const tailStart = Math.max(0, L.length - Math.round(sr * 0.02));
   for (let i = 0; i < L.length; i++) {
     if (!Number.isFinite(L[i]) || !Number.isFinite(R[i])) fail('NONFINITE_AUDIO', 'DSP generated nonfinite audio');
