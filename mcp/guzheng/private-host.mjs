@@ -2,7 +2,7 @@
 // The host builds every internal request itself: no client header, path or
 // body field can choose a caller, a job object or a storage scope.
 import { renderPlan } from '../../src/creation/render.js';
-import { buyerPlayback, buyerConflicts, buyerVoiceBudget } from '../../src/creation/guzheng/performance/buyer-score.js';
+import { buyerPlayback, resolvePlayback, spreadChords, buyerVoiceBudget } from '../../src/creation/guzheng/performance/buyer-score.js';
 import { BUYER_DAILY_JOBS, BUYER_DAILY_REQUESTS } from '../licensing/key-store.mjs';
 import { extractKey, hashKey } from '../licensing/keys.mjs';
 import { configured } from '../licensing/config.mjs';
@@ -157,20 +157,21 @@ function requestAdapters(env, scope, ownerHash) {
   }
   return {
     buyerLimits: { dailyRenders: BUYER_DAILY_JOBS, dailyRequests: BUYER_DAILY_REQUESTS, retentionSeconds: 3600 },
-    validateGuzheng(project, options) {
-      const plan = checkedPlan(project, options), conflicts = buyerConflicts(project);
+    validateGuzheng(project, options, groups) {
+      const plan = checkedPlan(project, options);
+      const { playback, conflicts } = resolvePlayback(spreadChords(project, groups));
       if (conflicts.length) return { plan, conflicts };
-      const voiceBudget = buyerVoiceBudget(buyerPlayback(project), plan);
+      const voiceBudget = buyerVoiceBudget(playback, plan);
       return { plan, conflicts, voiceBudget, ...(voiceBudget.fits ? {} : {
         status: 'render-limit', code: voiceBudget.code, message: voiceBudget.message, renderable: false,
       }) };
     },
     renderMode: `guzheng-cloud: rendered on the server; download the WAV with the same key. Longest render including tail: ${lengths}`,
     renderLimits: limits,
-    async renderGuzheng(project, options = {}) {
+    async renderGuzheng(project, options = {}, ctx, groups) {
       // Refused before any quota is spent.
       const plan = checkedPlan(project, options);
-      project = buyerPlayback(project);
+      project = buyerPlayback(project, groups);
       if (!usesGuzheng(project)) throw guzhengDenied();
       const voiceBudget = buyerVoiceBudget(project, plan);
       if (!voiceBudget.fits) throw coded(voiceBudget.code, voiceBudget.message);

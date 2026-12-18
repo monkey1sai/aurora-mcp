@@ -4,7 +4,7 @@ import { GUZHENG_FIELDS, guzhengKeys, sameGuzhengValue, validateAuthoredGuzhengE
 import { applyGuzhengPerformance, guzhengPerformancePlan } from '../../src/creation/guzheng/contract/performance.js';
 import { solveGuzheng } from '../../src/creation/guzheng/performance/solver.js';
 import { composeGuzhengScene } from '../../src/creation/guzheng/performance/compose.js';
-import { spreadChords, writeBuyerNotes } from '../../src/creation/guzheng/performance/buyer-score.js';
+import { expandedMembers, prepareBuyerNotes, spreadChords } from '../../src/creation/guzheng/performance/buyer-score.js';
 
 export { planGuzheng } from '../../src/creation/guzheng/performance/solver.js';
 export { composeGuzhengScene };
@@ -68,7 +68,8 @@ export function createGuzhengWorkService({ storage, resolveCaller } = {}) {
     return callerId;
   }
 
-  async function onCurrent({ workId, project, expectedRevision }, ctx, operate, allowStored = false) {
+  async function onCurrent({ workId, project, expectedRevision, expandedArpeggios }, ctx, operate, allowStored = false) {
+    const echoed = expandedArpeggios === undefined ? undefined : copy(expandedArpeggios);
     const supplied = allowStored && project === undefined ? null : validateProject(copy(project));
     const fingerprint = supplied && digest(supplied);
     const callerId = await caller(ctx);
@@ -85,16 +86,28 @@ export function createGuzhengWorkService({ storage, resolveCaller } = {}) {
       }
       const snapshot = record.project ?? supplied;
       if (record.project && (snapshot.revision !== record.revision || digest(snapshot) !== record.digest)) unavailable();
+      const notation = record.notation ?? { groups: [], claims: [] };
+      if ((record.notation || record.notationDigest) &&
+          (!record.notation || record.notationDigest !== digest([workId, record.digest, notation]))) unavailable();
+      if (echoed !== undefined && !sameGuzhengValue(echoed, notation.groups)) {
+        fail('REVISION_CONFLICT', 'Expanded arpeggios do not match the current score');
+      }
       const trusted = new Map(record.fields);
-      const { result, fields } = await operate(snapshot, trusted, tx, record);
+      const { result, fields, nextNotation = notation } = await operate(snapshot, trusted, tx, record, notation);
       if (fields !== undefined) {
         validateProject(result.project);
         if (result.project.revision !== record.revision + 1) {
           fail('REVISION_CONFLICT', 'Invalid guzheng successor revision');
         }
-        await tx.put(key, recordFor(callerId, result.project, fields));
+        const next = recordFor(callerId, result.project, fields);
+        if (nextNotation.groups.length || nextNotation.claims.length) {
+          expandedMembers(result.project, nextNotation.groups);
+          next.notation = nextNotation;
+          next.notationDigest = digest([workId, next.digest, nextNotation]);
+        }
+        await tx.put(key, next);
       }
-      return { ...result, workId };
+      return { ...result, workId, ...(nextNotation.groups.length ? { expandedArpeggios: copy(nextNotation.groups) } : {}) };
     });
   }
 
@@ -110,12 +123,16 @@ export function createGuzhengWorkService({ storage, resolveCaller } = {}) {
         return { result: { project } };
       });
     },
-    writeNotes({ notes, ...request }, ctx) {
+    writeNotes({ notes, setExpandedArpeggios, ...request }, ctx) {
       if (!Number.isInteger(request.expectedRevision)) fail('INVALID_ARGUMENT', 'Supply expectedRevision');
       const changes = copy(notes);
-      return onCurrent(request, ctx, (snapshot, trusted) => {
-        const project = writeBuyerNotes(snapshot, changes);
-        return { result: { project }, fields: successorFields(project, trusted) };
+      const replacement = setExpandedArpeggios === undefined ? undefined : copy(setExpandedArpeggios);
+      return onCurrent(request, ctx, (snapshot, trusted, tx, record, notation) => {
+        const groups = replacement === undefined ? notation.groups : replacement;
+        const { project, verified: claims } = prepareBuyerNotes(snapshot, changes, groups, notation.claims);
+        const verified = new Set(claims.map(([eventId, field]) => fieldKey({ trackIndex: 0, eventId, field })));
+        const fields = successorFields(project, trusted, key => verified.has(key));
+        return { result: { project }, fields, nextNotation: { groups, claims } };
       }, true);
     },
     async create({ project }, ctx) {
@@ -173,9 +190,9 @@ export function createGuzhengWorkService({ storage, resolveCaller } = {}) {
     arrange({ scope, intent, ...request }, ctx) {
       const selectedScope = scope === undefined ? undefined : copy(scope);
       const selectedIntent = intent === undefined ? undefined : copy(intent);
-      return onCurrent(request, ctx, (snapshot, trusted) => {
+      return onCurrent(request, ctx, (snapshot, trusted, tx, record, notation) => {
         const verify = evidence => verifyField(trusted, evidence);
-        const playback = spreadChords(snapshot);
+        const playback = spreadChords(snapshot, notation.groups);
         function planGuzheng(plan) {
           if (playback === snapshot) return solveGuzheng(plan, selectedIntent, verify);
           // Preserve selection and inference evidence at the written beat,
@@ -199,11 +216,11 @@ export function createGuzhengWorkService({ storage, resolveCaller } = {}) {
       });
     },
     resize({ lengthBeats, ...request }, ctx) {
-      return onCurrent(request, ctx, (snapshot, trusted) => {
+      return onCurrent(request, ctx, (snapshot, trusted, tx, record, notation) => {
         bounded(lengthBeats, 0.05, 720, 'lengthBeats');
         if (lengthBeats === snapshot.lengthBeats) return { result: { project: snapshot } };
         const project = edited(snapshot, next => { next.lengthBeats = lengthBeats; });
-        spreadChords(project); // delayed chord attacks must still fit after a trim
+        spreadChords(project, notation.groups); // delayed chord attacks must still fit after a trim
         return { result: { project }, fields: successorFields(project, trusted) };
       });
     },

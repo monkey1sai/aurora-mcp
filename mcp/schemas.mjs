@@ -107,7 +107,11 @@ const expectedRevision = i(0, 1000000).optional();
 export const Compose = ProjectInput.extend({ performance: guzhengPerformance().optional(), scene: scene.optional(), expectedRevision });
 
 export const GuzhengCreate = Create.extend({ kind: z.literal('music').optional() });
+export const ExpandedArpeggios = z.array(z.object({
+  group: GuzhengId, eventIds: z.array(GuzhengId).min(2).max(128),
+}).strict()).max(4096);
 const GuzhengWorkInput = ProjectInput.extend({
+  expandedArpeggios: ExpandedArpeggios.optional().describe('Optional unchanged timing declarations from the stored work.'),
   workId: z.uuidv4().describe('Work ID returned with the current score. Locates a work and does not authorize access.'),
   expectedRevision,
 });

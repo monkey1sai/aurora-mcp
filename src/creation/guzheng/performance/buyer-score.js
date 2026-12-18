@@ -1,6 +1,6 @@
 import { copy, fail, LIMITS, setTrack, validateEvent, validateProject } from '../../project.js';
 import {
-  GUZHENG_FIELDS, guzhengKeys, validateAuthoredGuzhengEvents, validateGuzhengId,
+  GUZHENG_FIELDS, guzhengKeys, validateAuthoredGuzhengEvents, validateGuzhengId, sameGuzhengValue,
 } from '../contract/score.js';
 import { guzhengPerformancePlan } from '../contract/performance.js';
 import { solveGuzheng } from './solver.js';
@@ -10,7 +10,43 @@ import { GUZHENG_VOICE_FRAMES, guzhengStrokes, guzhengVoiceFrames } from '../../
 // A chord's beat remains the written beat. Spread attacks on a private playback
 // copy only, so retries, reads and partial edits never accumulate delays.
 export const ARPEGGIO_STEP = 0.15;
-export function spreadChords(project) {
+// A declaration names one complete group on the buyer's single track.
+// Never infer timing mode from beat spacing or a group name alone.
+export function expandedMembers(project, groups) {
+  const members = new Set();
+  if (!Array.isArray(groups) || groups.length > LIMITS.events / 2) fail('INVALID_ARGUMENT', 'Invalid expandedArpeggios');
+  if (!groups.length) return members;
+  if (project.tracks.length !== 1) fail('INVALID_ARGUMENT', 'Expanded arpeggios require a single guzheng track');
+  const byId = new Map(), counts = new Map(), seen = new Set();
+  for (const event of project.tracks[0].events) {
+    const arp = event.guzheng?.arpeggio?.value;
+    if (!arp) continue;
+    byId.set(event.id, event);
+    counts.set(arp.group, (counts.get(arp.group) ?? 0) + 1);
+  }
+  for (const declaration of groups) {
+    guzhengKeys(declaration, ['group', 'eventIds'], 'expandedArpeggios');
+    const { group, eventIds } = declaration;
+    validateGuzhengId(group, 'expandedArpeggios.group');
+    if (seen.has(group) || !Array.isArray(eventIds) || eventIds.length < 2 || eventIds.length > 128 ||
+        counts.get(group) !== eventIds.length) fail('INVALID_ARGUMENT', 'List each expanded group once with all its members');
+    seen.add(group);
+    let previous = -Infinity;
+    for (const [order, id] of eventIds.entries()) {
+      validateGuzhengId(id, 'expandedArpeggios.eventIds');
+      const event = byId.get(id), arp = event?.guzheng.arpeggio.value;
+      if (members.has(id) || arp?.group !== group || arp.order !== order || event.beat <= previous) {
+        fail('INVALID_ARGUMENT', 'Expanded members must match event ids, group, consecutive order from zero and strictly increasing beats');
+      }
+      members.add(id);
+      previous = event.beat;
+    }
+  }
+  return members;
+}
+
+export function spreadChords(project, groups = []) {
+  const expanded = expandedMembers(project, groups);
   if (!project.tracks.some(track => track.events.some(e => e.guzheng?.arpeggio))) return project;
   const playback = copy(project);
   for (const track of playback.tracks) {
@@ -21,7 +57,7 @@ export function spreadChords(project) {
       const key = JSON.stringify([event.beat, arp.group, arp.order]);
       if (occupied.has(key)) fail('INVALID_ARGUMENT', event.id + '.arpeggio.order: use distinct orders within a chord');
       occupied.add(key);
-      event.beat += arp.order * ARPEGGIO_STEP;
+      if (!expanded.has(event.id)) event.beat += arp.order * ARPEGGIO_STEP;
       if (event.beat + event.dur > project.lengthBeats + 1e-6) {
         fail('INVALID_ARGUMENT', event.id + '.arpeggio.order: leave room for the delayed note or shorten dur');
       }
@@ -30,18 +66,22 @@ export function spreadChords(project) {
   return validateProject(playback);
 }
 
-export function buyerConflicts(project, options) {
-  const plan = guzhengPerformancePlan(spreadChords(project));
+export function buyerConflicts(project, options, groups) {
+  const plan = guzhengPerformancePlan(spreadChords(project, groups));
   return solveGuzheng(plan, undefined, undefined, options).conflicts;
 }
 
 // The DSP otherwise picks the nearest string, which may be higher than a
 // pressed pitch. Use the solver's feasible choice without authoring it.
-export function buyerPlayback(project) {
-  const spread = spreadChords(project);
+export function buyerPlayback(project, groups) {
+  const spread = spreadChords(project, groups);
   if (!spread.tracks.some(t => t.events.some(e => e.type === 'on' && !e.guzheng?.string))) return spread;
+  return resolvePlayback(spread).playback;
+}
+
+export function resolvePlayback(spread) {
   const { edits, conflicts } = solveGuzheng(guzhengPerformancePlan(spread));
-  if (conflicts.length) return spread; // preserve existing renderer diagnostics for old scores
+  if (conflicts.length || !edits.some(edit => edit.fields.string)) return { playback: spread, conflicts };
   const playback = copy(spread);
   const tracks = playback.tracks.map(t => new Map(t.events.map(e => [e.id, e])));
   for (const { trackIndex, eventId, fields } of edits) {
@@ -50,7 +90,7 @@ export function buyerPlayback(project) {
     event.guzheng ??= {};
     event.guzheng.string = { value: fields.string, source: 'inferred', protected: false };
   }
-  return validateProject(playback);
+  return { playback: validateProject(playback), conflicts };
 }
 
 // Count playback (including chord spreading and inferred strings), never the
@@ -68,7 +108,38 @@ export function buyerVoiceBudget(playback, { sampleRate, frames, tailSeconds }) 
     ...(excess ? { code: 'GUZHENG_RENDER_LIMIT', message: `Voice frames ${used} exceed ${GUZHENG_VOICE_FRAMES} by ${excess}. Add techniques.damp, reduce accompaniment or lower sampleRate.` } : {}) };
 }
 
-export function writeBuyerNotes(snapshot, notes) {
+// Reconstruct imported finger assignments without exposing the claimed
+// values to the solver. Recheck retained claims after edits, even when an
+// adjacent note (rather than the finger's own event) changed.
+function verifyBuyerFingers(project, groups, claims) {
+  if (!claims.length) return [];
+  const bare = copy(project);
+  const events = new Map(bare.tracks[0].events.map(e => [e.id, e]));
+  const retained = [];
+  for (const [id, field] of claims) {
+    const fields = events.get(id)?.guzheng, entry = fields?.[field];
+    if (entry?.source !== 'inferred') continue; // explicitly edited or removed
+    if (entry.protected || !['leftFinger', 'rightFinger'].includes(field)) {
+      fail('INVALID_ARGUMENT', 'Only unprotected solver finger assignments may be verified');
+    }
+    retained.push([id, field, entry.value]);
+    delete fields[field];
+  }
+  const { edits, conflicts } = solveGuzheng(guzhengPerformancePlan(spreadChords(bare, groups)));
+  const issued = new Map(edits.map(edit => [edit.eventId, edit.fields]));
+  for (const [id, field, value] of retained) {
+    if (conflicts.length || !sameGuzhengValue(issued.get(id)?.[field], value)) {
+      fail('INVALID_ARGUMENT', id + '.' + field + ': inferred finger does not match the current solver result');
+    }
+  }
+  return retained.map(([id, field]) => [id, field]);
+}
+
+export function writeBuyerNotes(snapshot, notes, groups) {
+  return prepareBuyerNotes(snapshot, notes, groups).project;
+}
+
+export function prepareBuyerNotes(snapshot, notes, groups = [], priorClaims = []) {
   if (!Array.isArray(notes) || !notes.length || notes.length > LIMITS.events) {
     fail('RESOURCE_LIMIT', 'notes: send 1..8192 edits per request');
   }
@@ -77,8 +148,8 @@ export function writeBuyerNotes(snapshot, notes) {
   const positions = new Map(events.map((event, index) => [event.id, index]));
   const seen = new Set();
   for (const [index, patch] of notes.entries()) {
-    guzhengKeys(patch, ['id', 'note', 'beat', 'dur', 'vel', 'techniques'], 'notes[' + index + '] (id, note, beat, dur, vel, techniques)');
-    const { id, techniques, ...values } = patch;
+    guzhengKeys(patch, ['id', 'note', 'beat', 'dur', 'vel', 'techniques', 'notation'], 'notes[' + index + ']');
+    const { id, techniques, notation, ...values } = patch;
     validateGuzhengId(id, 'notes[' + index + '].id');
     if (seen.has(id)) fail('INVALID_ARGUMENT', id + '.id: supply each note once');
     seen.add(id);
@@ -87,6 +158,11 @@ export function writeBuyerNotes(snapshot, notes) {
     }
     const position = positions.get(id) ?? events.length;
     const event = { type: 'on', id, ...events[position], ...values };
+    if (notation !== undefined) {
+      if (track.events.length || techniques !== undefined) fail('INVALID_ARGUMENT', 'Use notation only on an empty work, without techniques on that note');
+      guzhengKeys(notation, GUZHENG_FIELDS, id + '.notation');
+      event.guzheng = copy(notation);
+    }
     if (techniques !== undefined) {
       const path = id + '.techniques';
       if (!techniques || typeof techniques !== 'object' || Array.isArray(techniques)) {
@@ -112,9 +188,22 @@ export function writeBuyerNotes(snapshot, notes) {
     }
     events[position] = event;
   }
-  validateAuthoredGuzhengEvents(events, track.events);
+  const claims = [...priorClaims];
+  if (track.events.length) validateAuthoredGuzhengEvents(events, track.events);
+  else {
+    const authored = copy(events);
+    for (const event of authored) {
+      for (const [field, entry] of Object.entries(event.guzheng ?? {})) {
+        if (entry.source !== 'inferred') continue;
+        claims.push([event.id, field]);
+        delete event.guzheng[field];
+      }
+    }
+    validateAuthoredGuzhengEvents(authored);
+  }
   const project = setTrack(snapshot, 0, { events }, snapshot.revision);
-  const conflicts = buyerConflicts(project, { detailed: true });
+  const verified = verifyBuyerFingers(project, groups, claims);
+  const conflicts = buyerConflicts(project, { detailed: true }, groups);
   if (conflicts.length) {
     const { eventId, code, action, remedies, previousId, string } = conflicts[0];
     if (code === 'string-busy') {
@@ -127,5 +216,5 @@ export function writeBuyerNotes(snapshot, notes) {
       ': ' + code + '. ' + remedies.join(' or ') + (code === 'unplayable-pitch'
         ? '. Check note, string, bend and vibrato depth against open pitch + 0..300 cents' : ''));
   }
-  return project;
+  return { project, verified };
 }

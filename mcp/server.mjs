@@ -152,15 +152,17 @@ export function createGuzhengServer(adapters = {}) {
   const techniques = Object.fromEntries(Object.entries(note.guzheng.unwrap().shape)
     .map(([key, field]) => [key, field.unwrap().shape.value.nullable().optional()]));
   const edit = obj({ id: note.id, note: note.note.optional(), beat: note.beat.optional(),
-    dur: note.dur.optional(), vel: note.vel.optional(), techniques: obj(techniques).optional() });
+    dur: note.dur.optional(), vel: note.vel.optional(), techniques: obj(techniques).optional(),
+    notation: note.guzheng.describe('Initial score only. Preserve authored values and check unprotected inferred fingers against the solver.') });
   const noteSchema = z.toJSONSchema(edit);
   // Validate after merging with the stored note so errors can name the event
-  // and duration-dependent bounds. No client-supplied provenance is accepted.
+  // and duration-dependent bounds. The host verifies inferred fingers.
   const notes = z.array(describeAs(z.unknown(), noteSchema)).min(1).max(P.LIMITS.events);
   const compose = obj({ ...S.GuzhengWorkCompose.shape, project: project.optional(),
-    notes: notes.optional(), restoreScore: z.literal(true).optional() })
+    notes: notes.optional(), restoreScore: z.literal(true).optional(),
+    setExpandedArpeggios: S.ExpandedArpeggios.optional() })
     .refine(a => [a.notes, a.restoreScore, a.scene, a.performance].filter(x => x !== undefined).length === 1 &&
-      (a.notes !== undefined || a.project !== undefined) &&
+      (a.notes !== undefined || (a.project !== undefined && a.setExpandedArpeggios === undefined)) &&
       (!(a.notes || a.restoreScore) || a.expectedRevision !== undefined),
     'Choose notes, restoreScore, scene or performance. Supply expectedRevision for notes and restoreScore, and project except for notes.');
   const sameString = `A plucked string rings for ${RING_SECONDS} s, even after dur. If either of two notes on that string needs pressure (bend, vibrato or non-open pitch) during this time, set techniques.damp on the earlier note, e.g. {"offsetBeats":0.5,"hand":"left"}. Allow at least ${DAMP_SECONDS} s from damping to the next pluck or press, whichever comes first. A non-open pitch or bend starting at offset 0 needs pressure ${PREPRESS_SECONDS} s before the pluck. Measure offsetBeats from the earlier onset, within its dur. Convert seconds to beats with seconds × bpm / 60. If too close, space the notes out or change string.`;
@@ -170,6 +172,8 @@ export function createGuzhengServer(adapters = {}) {
   ];
   const voicing = 'options.voicing: classic (default) uses recorded attacks and modeled decay. natural plays recorded tails with a fixed small hall, including background noise and occasional contact sounds. Allow tailSeconds 5–6 for natural.';
   const writing = {
+    expandedArpeggios: 'With notes, setExpandedArpeggios replaces the whole list. Each {group,eventIds} names every member in order 0..n-1 with strictly increasing beats already spread. Omit to keep, [] to undo. Read expandedArpeggios with the work. Other groups still use order × 0.15 beats.',
+    notation: 'On an empty work, use notes[].notation instead of techniques for {value,source,protected} fields. Inferred fingers must be unprotected and reproduced by the solver. Use techniques for later edits.',
     sameString, sameStringExample,
     create: { tool: 'create_project', arguments: { axes: { rhythm: { bpm: 60, bars: 8 } } } },
     write: { tool: 'compose_music', arguments: { workId: '<workId>', expectedRevision: 0,
@@ -238,7 +242,7 @@ export function createGuzhengServer(adapters = {}) {
     if (!args.notes) return reply(data.status || 'validated', data);
     let voiceBudgets;
     try {
-      const playback = buyerPlayback(data.project);
+      const playback = buyerPlayback(data.project, data.expandedArpeggios);
       voiceBudgets = [24000, 48000].map(sampleRate =>
         buyerVoiceBudget(playback, renderPlan(playback, { sampleRate })));
     } catch (error) {
@@ -256,15 +260,15 @@ export function createGuzhengServer(adapters = {}) {
     async ({ options, readScore, ...input }, ctx) => {
       if (readScore) return callWork('readScore', input, ctx);
       const work = await readWork(input, ctx);
-      if (adapters.validateGuzheng) return { ...work, ...adapters.validateGuzheng(work.project, options) };
+      if (adapters.validateGuzheng) return { ...work, ...adapters.validateGuzheng(work.project, options, work.expandedArpeggios) };
       return { ...work, plan: renderPlan(work.project, options) };
     });
   register('render_audio', 'Render stereo WAV. Check get_capabilities.renderLimits including tail and buyerLimits for daily quota and retention. Download with the same key. ' + voicing, read,
     async ({ options, ...input }, ctx) => {
-      const { project } = await readWork(input, ctx);
+      const { project, expandedArpeggios } = await readWork(input, ctx);
       renderPlan(project, options);
       if (typeof adapters.renderGuzheng !== 'function') P.fail('GUZHENG_RENDER_UNAVAILABLE', 'This host has no guzheng-21 renderer');
-      return adapters.renderGuzheng(project, options ?? {}, ctx);
+      return adapters.renderGuzheng(project, options ?? {}, ctx, expandedArpeggios);
     }, false);
   register('get_render_result', 'Get the status of a guzheng render job.', obj({ id: z.string().min(1).max(100) }),
     ({ id }) => adapters.result ? adapters.result(id) : { status: 'unavailable' });

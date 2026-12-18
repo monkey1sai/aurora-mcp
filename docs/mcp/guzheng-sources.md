@@ -1,5 +1,9 @@
 # 古箏 21 弦音色來源與短版試聽
 
+買家匯入已經錯開拍點的琶音時，在 `compose_music` 的 `notes` 批次附上 `setExpandedArpeggios`，例如 `[{"group":"arc","eventIds":["first","second"]}]`。每組須包含同名群組的全部音符 ID，按 `order` 從 0 連續排列，拍點嚴格遞增。這些音保留原拍點及琶音標記。未列出的組仍按 `order × 0.15` 拍延遲，同拍琶音不用宣告。每次指定都會取代整張清單，省略則沿用，傳空陣列可撤回。宣告與作品版本一起儲存，讀回時見 `expandedArpeggios`。重送讀回的清單只核對版本內容，不會修改設定。
+
+空白作品首次寫入時，每音可用 `notation` 取代 `techniques`，保留每欄的 `value`、`source` 和 `protected`。僅允許未鎖定的左右手指法標成 `inferred`。伺服器移除待核指法後重新求解，逐欄相符才採用。局部更新用 `techniques`，未動到的匯入指法仍要符合新譜的求解結果，否則整批拒絕。更新均須帶目前的 `expectedRevision`。
+
 錄音起音來自 Pufermufin 的 D 調五聲古箏錄音，以及像素小寶樣本庫的 CC0 1.0 衍生切片。衍生庫使用有損 HQ MP3 預覽做切片，發布為 48 kHz、16-bit、單聲道 FLAC。原琴弦數和原生多力度錄音均未證實。 [Freesound 396868](https://freesound.org/people/Pufermufin/sounds/396868/) · [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/legalcode.en)
 
 樣本固定在 `XSXB-Band-Samples@4ce222ecff5f6f1e38470b1e8b22eb31b1a3a040`。`XSXB-Band@4450128bb48888c3247d77ff9ba5ebb13cef186e` 的 `public/library.json` SHA-256 為 `c1dc1a29002a031bc01a2f4a435b68331dc4c25d7e5dd536cc0030eb53412ca2`。古箏 34 筆依原序串接小寫雜湊、兩個空格、相對路徑及 LF，SHA-256 為 `01d8fd084fd7b5210927c11e514e942ab4c4f1ab91b4d21a12c467b5a77346cc`。 [固定樣本版本](https://github.com/sparklecatta-lang/XSXB-Band-Samples/tree/4ce222ecff5f6f1e38470b1e8b22eb31b1a3a040) · [固定來源清單](https://github.com/sparklecatta-lang/XSXB-Band/blob/4450128bb48888c3247d77ff9ba5ebb13cef186e/public/library.json)
