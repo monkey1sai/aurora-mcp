@@ -1,0 +1,216 @@
+// Shared plumbing for cloud render jobs plus the buyer-only guzheng host.
+// The host builds every internal request itself: no client header, path or
+// body field can choose a caller, a job object or a storage scope.
+import { renderPlan } from '../../src/creation/render.js';
+import { extractKey, hashKey } from '../licensing/keys.mjs';
+import { configured } from '../licensing/config.mjs';
+import { guzhengDenied, sha256, usesGuzheng } from './samples.mjs';
+
+// Body aggregation plus SHA-256 must fit the Worker memory budget.
+export const CLOUD_BYTES = 32000000;
+// Rendering holds about 16 bytes of float audio per frame plus the finished WAV in one 128 MB isolate.
+// 5,400,000 frames (112 s at 48 kHz, or the full 180 s at 24 kHz) is the largest size exercised locally;
+// GUZHENG_MAX_RENDER_FRAMES can only lower it.
+export const CLOUD_FRAMES = 5400000;
+export const frameLimit = env => { const wanted = Number(env?.GUZHENG_MAX_RENDER_FRAMES); return Number.isInteger(wanted) && wanted >= 16000 && wanted <= CLOUD_FRAMES ? wanted : CLOUD_FRAMES; };
+export const PRIVATE_OWNER = 'x-aurora-private-owner';
+const PRIVATE_WORK = 'x-aurora-private-work';
+const PRIVATE_ORIGIN = 'x-aurora-private-origin';
+const PRIVATE_OBJECT = 'x-aurora-private-object';
+const internalHeaders = [PRIVATE_OWNER, PRIVATE_WORK, PRIVATE_ORIGIN, PRIVATE_OBJECT];
+const workId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const objectId = /^[a-f0-9]{64}$/;
+const audioPath = /^\/jobs\/([a-f0-9-]{36})\/audio(?:\/k\/([A-Za-z0-9_-]{1,256})\/?)?$/;
+const mcpPath = /^\/mcp(?:\/k\/[A-Za-z0-9_-]+\/?)?$/;
+export const privateRoutes = Object.freeze({
+  create: '/guzheng-private/create',
+  status: '/guzheng-private/status',
+  audio: '/guzheng-private/audio',
+});
+// Render failures a paying caller can act on. Everything else stays an access denial.
+export const RENDER_FAILURES = Object.freeze(['GUZHENG_TECHNIQUE_UNAVAILABLE', 'GUZHENG_RENDER_LIMIT', 'RESOURCE_LIMIT', 'NONFINITE_AUDIO']);
+
+const json = (data, status) => Response.json(data, { status, headers: { 'cache-control': 'no-store' } });
+const denied = () => json({ error: 'GUZHENG_ACCESS_DENIED' }, 403);
+const unavailable = () => json({ error: 'PRIVATE_HOST_UNAVAILABLE' }, 503);
+const coded = (code, message) => Object.assign(new Error(message), { code });
+
+export async function boundedBody(request, maximum) {
+  const announced = Number(request.headers.get('content-length')); if (announced > maximum) throw new Error('Request exceeds byte budget');
+  const reader = request.body?.getReader(); if (!reader) return new Uint8Array();
+  const parts = []; let size = 0, timer;
+  const timeout = new Promise((_,reject)=>{timer=setTimeout(()=>{reader.cancel().catch(()=>{});reject(new Error('UPLOAD_TIMEOUT: body exceeded 30 seconds'));},30000);});
+  try { for (;;) { const { value, done } = await Promise.race([reader.read(),timeout]); if (done) break; size += value.length; if (size > maximum) { await reader.cancel(); throw new Error('Request exceeds byte budget'); } parts.push(value); } } finally { clearTimeout(timer); }
+  const bytes = new Uint8Array(size); let offset = 0; for (const part of parts) { bytes.set(part, offset); offset += part.length; } return bytes;
+}
+
+export async function budget(env, bytes) {
+  const response = await env.BUDGET.get(env.BUDGET.idFromName('daily')).fetch('https://budget/allow', { method:'POST', body:JSON.stringify(bytes === undefined ? {} : {bytes}) });
+  return response.ok;
+}
+
+export function cloudPlan(project, options) { const plan = renderPlan(project, options); if (plan.bytes > CLOUD_BYTES) throw new Error('CLOUD_OUTPUT_LIMIT: choose 24000 Hz, 16-bit or a shorter project; cloud upload limit is 32 MB'); return plan; }
+
+const keyStore = (env) => env.KEYS.get(env.KEYS.idFromName('keys'));
+export const keyCall = (env, route, hash) => keyStore(env).fetch('https://keys' + route, { method: 'POST', body: JSON.stringify({ hash }) });
+
+// With an order ID the key must also be the current buyer key of exactly that order.
+export async function revalidateGuzheng(env, hash, orderId) {
+  const response = await keyStore(env).fetch('https://keys/revalidate-guzheng', {
+    method: 'POST', body: JSON.stringify(orderId === undefined ? { hash } : { hash, orderId }),
+  });
+  return response.ok && (await response.json())?.ok === true;
+}
+
+// Works belong to the paid order, so a re-sent key keeps them and another order never sees them.
+export async function buyerCallerId(orderId) {
+  if (typeof orderId !== 'string' || !orderId.trim()) return null;
+  return sha256(new TextEncoder().encode(JSON.stringify(['guzheng-buyer-caller-v1', orderId])));
+}
+
+// The deployed origin comes from a service-side variable only.
+function hostScope(env) {
+  const origin = env?.GUZHENG_PRIVATE_ORIGIN;
+  if (typeof origin !== 'string') return null;
+  try {
+    const url = new URL(origin);
+    const dnsName = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(url.hostname) && /[a-z]/.test(url.hostname);
+    if (url.protocol !== 'https:' || origin !== url.origin || !dnsName || url.hostname.endsWith('.localhost')) return null;
+    return { origin };
+  } catch {
+    return null;
+  }
+}
+
+export function samePrivateScope(left, right) {
+  return !!left && !!right && typeof left.origin === 'string' && left.origin === right.origin &&
+    typeof left.objectId === 'string' && left.objectId === right.objectId;
+}
+
+export function privateObjectScope(env, id, physicalId) {
+  const scope = hostScope(env);
+  if (!scope || typeof id !== 'string' || !workId.test(id) ||
+      typeof physicalId !== 'string' || !objectId.test(physicalId) ||
+      env.JOBS.idFromName(id).toString() !== physicalId) return null;
+  return { ...scope, objectId: physicalId };
+}
+
+export function readPrivateJobRequest(request, env, stateId) {
+  if (new URL(request.url).origin !== 'https://job') return null;
+  const id = request.headers.get(PRIVATE_WORK);
+  const ownerHash = request.headers.get(PRIVATE_OWNER);
+  const scope = privateObjectScope(env, id, stateId.toString());
+  if (!objectId.test(ownerHash ?? '') || !samePrivateScope(scope, {
+    origin: request.headers.get(PRIVATE_ORIGIN),
+    objectId: request.headers.get(PRIVATE_OBJECT),
+  })) return null;
+  return { id, ownerHash, scope };
+}
+
+function privateJobCall(env, scope, id, ownerHash, route, body) {
+  const object = env.JOBS.idFromName(id), physicalId = object.toString();
+  if (!objectId.test(physicalId)) throw guzhengDenied();
+  return env.JOBS.get(object).fetch('https://job' + route, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: { [PRIVATE_OWNER]: ownerHash, [PRIVATE_WORK]: id, [PRIVATE_ORIGIN]: scope.origin, [PRIVATE_OBJECT]: physicalId },
+    body,
+  });
+}
+
+function matchesIngress(request, url, scope) {
+  const origin = request.headers.get('origin');
+  return url.origin === scope.origin && !url.search && !url.hash &&
+    (origin === null || origin === scope.origin) && !internalHeaders.some(name => request.headers.has(name));
+}
+
+async function admitted(env, request) {
+  return (await env.LIMITER.limit({ key: request.headers.get('cf-connecting-ip') || 'unknown' })).success === true;
+}
+
+function requestAdapters(env, scope, ownerHash) {
+  const delivery = id => ({
+    downloadUrl: scope.origin + '/jobs/' + id + '/audio',
+    download: 'GET downloadUrl with the same Authorization header, or open downloadUrl + "/k/<your key>" in a browser. Only the key that rendered this job can fetch it before expiresAt.',
+  });
+  return {
+    renderMode: 'guzheng-cloud: rendered on the server; download the WAV with the same key',
+    async renderGuzheng(project, options = {}) {
+      const plan = cloudPlan(project, options);
+      // Refused before any quota is spent.
+      if (plan.frames > frameLimit(env)) throw coded('RESOURCE_LIMIT', `RESOURCE_LIMIT: ${plan.seconds.toFixed(1)} s at ${plan.sampleRate} Hz is too long to render here; use sampleRate 24000 or a shorter piece`);
+      if (!usesGuzheng(project)) throw guzhengDenied();
+      if (!await revalidateGuzheng(env, ownerHash).catch(() => false)) throw guzhengDenied();
+      const reserved = await keyCall(env, '/reserve-job', ownerHash);
+      if (reserved.status === 429) throw coded('KEY_DAILY_JOBS', 'KEY_DAILY_JOBS: daily render quota for this key reached; retry tomorrow UTC');
+      if (!reserved.ok) throw guzhengDenied();
+      if (!await budget(env, plan.bytes)) throw coded('DAILY_RENDER_BUDGET', 'DAILY_RENDER_BUDGET: daily render quota reached; retry tomorrow UTC');
+      const id = crypto.randomUUID();
+      const response = await privateJobCall(env, scope, id, ownerHash, privateRoutes.create, JSON.stringify({ id, project, options }));
+      if (response.status === 422) {
+        const failure = await response.json().catch(() => null);
+        if (RENDER_FAILURES.includes(failure?.error)) throw coded(failure.error, String(failure.message || failure.error).slice(0, 300));
+      }
+      if (!response.ok) throw guzhengDenied();
+      return { ...await response.json(), ...delivery(id), resultTool: 'get_render_result' };
+    },
+    async result(id) {
+      if (typeof id !== 'string' || !workId.test(id)) throw coded('INVALID_ARGUMENT', 'Invalid job ID');
+      const response = await privateJobCall(env, scope, id, ownerHash, privateRoutes.status);
+      if (response.status === 404) throw coded('JOB_EXPIRED_OR_MISSING', 'JOB_EXPIRED_OR_MISSING');
+      if (!response.ok) throw guzhengDenied();
+      return { ...await response.json(), ...delivery(id) };
+    },
+  };
+}
+
+// Used only by the dedicated buyer ingress. Only a currently active key that this
+// store issued for a paid order is admitted; every other key is rejected.
+export function createPrivateGuzhengHost(env, { productName = 'Guzheng MCP' } = {}) {
+  const scope = hostScope(env);
+  const ready = scope && env.KEYS && env.JOBS && env.BUDGET && env.LIMITER;
+  const keyRejected = error => json({
+    error, message: `A purchased ${productName} key is required. Send Authorization: Bearer <key> or use /mcp/k/<key>.`,
+    ...(configured(env.PURCHASE_URL) ? { purchaseUrl: env.PURCHASE_URL } : {}),
+  }, 401);
+  return Object.freeze({
+    async authorize(request) {
+      try {
+        if (!ready) return unavailable();
+        const url = new URL(request.url);
+        if (!mcpPath.test(url.pathname) || !matchesIngress(request, url, scope)) return denied();
+        if (!await admitted(env, request)) return json({ error: 'RATE_LIMIT' }, 429);
+        const { key, mcpUrl } = extractKey(request);
+        if (!key) return keyRejected('KEY_REQUIRED');
+        const ownerHash = await hashKey(key);
+        const verified = await keyCall(env, '/verify', ownerHash);
+        if (verified.status === 401) return keyRejected('KEY_INVALID');
+        if (verified.status === 429) return json({ error: 'KEY_DAILY_REQUESTS', message: 'Daily request quota for this key reached; retry tomorrow UTC.' }, 429);
+        if (!verified.ok) return json({ error: 'KEY_VERIFY_FAILED' }, 503);
+        const identity = await verified.json();
+        const callerId = identity?.kind === 'buyer' ? await buyerCallerId(identity.orderId) : null;
+        if (!callerId) return keyRejected('KEY_INVALID');
+        if (!await budget(env)) return json({ error: 'DAILY_REQUEST_BUDGET', message: 'Daily request quota reached; retry tomorrow UTC.' }, 429);
+        return { callerId, ownerHash, orderId: identity.orderId, mcpUrl, adapters: requestAdapters(env, scope, ownerHash) };
+      } catch {
+        return unavailable();
+      }
+    },
+    async getAudio(request) {
+      try {
+        if (!ready) return unavailable();
+        const url = new URL(request.url);
+        const [, id, pathKey] = audioPath.exec(url.pathname) ?? [];
+        if (request.method !== 'GET' || !workId.test(id ?? '') || !matchesIngress(request, url, scope)) return denied();
+        if (!await admitted(env, request)) return json({ error: 'RATE_LIMIT' }, 429);
+        // Header forms match the MCP route; the path form lets a browser fetch the WAV.
+        const key = extractKey(new Request(scope.origin + '/mcp', { headers: request.headers })).key ?? pathKey;
+        if (!key) return keyRejected('KEY_REQUIRED');
+        const response = await privateJobCall(env, scope, id, await hashKey(key), privateRoutes.audio);
+        // One answer for a wrong key, another caller's job and a missing or expired job.
+        return response.ok ? response : denied();
+      } catch {
+        return denied();
+      }
+    },
+  });
+}

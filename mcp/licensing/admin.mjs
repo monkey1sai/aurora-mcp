@@ -4,6 +4,7 @@ import { configured } from './config.mjs';
 import { parseOrderCsv } from './csv.mjs';
 import { ADMIN_HTML } from './admin-page.mjs';
 import { issueAndDeliver, rotateAndDeliver } from './deliver.mjs';
+import { licensingProfile } from './mailer.mjs';
 
 export const MAX_CSV_BYTES = 1000000;
 // Worker subrequest cap (Free plan: 50). Each new issuance may cost issue + mail + delivery + pending-add.
@@ -108,7 +109,10 @@ export async function handleAdmin(request, env) {
   const url = new URL(request.url), path = url.pathname;
   if (path === '/admin' || path === '/admin/') {
     if (request.method !== 'GET' && request.method !== 'HEAD') return fail('METHOD_NOT_ALLOWED', 405);
-    return new Response(ADMIN_HTML, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': ADMIN_CSP } });
+    // Another store that reuses this page shows its own name in the two headings.
+    const { tag } = licensingProfile(env);
+    const html = tag === 'Aurora' ? ADMIN_HTML : ADMIN_HTML.replaceAll('Aurora 金鑰管理', tag.replace(/[&<>"']/g, '') + ' 金鑰管理');
+    return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': ADMIN_CSP } });
   }
   if (!path.startsWith('/admin/api/')) return path.startsWith('/admin/') ? fail('NOT_FOUND', 404) : null;
   if (!env.ADMIN_TOKEN) return fail('ADMIN_NOT_CONFIGURED', 503);

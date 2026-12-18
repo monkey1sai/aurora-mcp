@@ -1,0 +1,43 @@
+{
+  "$schema": "https://unpkg.com/wrangler@4.133.0/config-schema.json",
+  // Guzheng buyer Worker. Separate Worker, storage, keys and rate-limit namespace from aurora-mcp.
+  "name": "guzheng-mcp",
+  "main": "mcp/guzheng-commerce/buyer-worker.mjs",
+  "compatibility_date": "2026-09-23",
+  // node:crypto digests in the guzheng work service.
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "preview_urls": false,
+  // OWNER_EMAIL is personal and this repo is public: enter it with `wrangler secret put` or in the Cloudflare dashboard.
+  // keep_vars stops a deploy from removing a dashboard value.
+  "keep_vars": true,
+  // Audio is rendered inside the RenderJob object. The 30 s default CPU budget is too small for a long piece;
+  // 300000 ms is the documented maximum and needs the Workers Paid plan. Measured cost and the untested
+  // memory margin are in docs/mcp/guzheng-listing-and-delivery.md, section 10. A render is also capped at
+  // 5,400,000 frames in code; add "GUZHENG_MAX_RENDER_FRAMES" to vars to lower that cap.
+  "limits": { "cpu_ms": 300000 },
+  "durable_objects": {
+    "bindings": [
+      { "name": "KEYS", "class_name": "KeyStore" },
+      { "name": "BUDGET", "class_name": "AdmissionBudget" },
+      { "name": "JOBS", "class_name": "RenderJob" },
+      { "name": "WORKS", "class_name": "GuzhengWorks" }
+    ]
+  },
+  "migrations": [
+    { "tag": "guzheng-v1", "new_sqlite_classes": ["KeyStore", "AdmissionBudget", "RenderJob", "GuzhengWorks"] }
+  ],
+  "vars": {
+    "PUBLIC_ORIGIN": "https://guzheng-mcp.xshiujj.workers.dev",
+    "GUZHENG_PRIVATE_ORIGIN": "https://guzheng-mcp.xshiujj.workers.dev",
+    "PURCHASE_URL": "https://portaly.cc/monkey1sai/product/cvZj9DAjdrsyrPYSMOAu",
+    "PORTALY_PRODUCT_ID": "cvZj9DAjdrsyrPYSMOAu",
+    "MAIL_FROM": "Guzheng MCP <keys@jackshappybot.com>",
+    "PRODUCT_NAME": "古箏 MCP",
+    "PRODUCT_TAG": "古箏 MCP",
+    "MCP_INSTALL_NAME": "guzheng",
+    "KEY_MAIL_RENDER_NOTE": "渲染在伺服器完成。下載音檔：用瀏覽器開啟回傳的 downloadUrl 再加上「/k/你的金鑰」，或帶同一個 Authorization 標頭下載；音檔保留一小時。"
+  },
+  "ratelimits": [{ "name": "LIMITER", "namespace_id": "7801", "simple": { "limit": 60, "period": 60 } }],
+  "r2_buckets": [{ "binding": "GUZHENG_PRIVATE_SAMPLES", "bucket_name": "guzheng-private-samples" }]
+}

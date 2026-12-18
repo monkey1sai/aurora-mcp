@@ -5,7 +5,7 @@ import * as P from '../src/creation/project.js';
 import * as C from '../src/creation/compose.js';
 import * as L from '../src/creation/library.js';
 import * as TE from '../src/creation/timbre-engine.js';
-import { GUZHENG_21, validateAuthoredGuzhengEvents, withGuzhengEventIds } from '../src/creation/guzheng/contract/score.js';
+import { GUZHENG_21, sameGuzhengValue, validateAuthoredGuzhengEvents, withGuzhengEventIds } from '../src/creation/guzheng/contract/score.js';
 import { inspectTimbreStatic } from '../src/creation/timbre-analysis.js';
 import { renderPlan } from '../src/creation/render.js';
 const obj = fields => z.object(fields).strict();
@@ -20,6 +20,26 @@ function freezeSnapshot(value) {
     Object.freeze(value);
   }
   return value;
+}
+
+function planWithIntent(planGuzheng, intent) {
+  const request = freezeSnapshot(P.copy(intent));
+  const { kind, ...requestedFields } = request;
+  return plan => {
+    const tremoloTargets = kind === 'tremolo-pluck' ? new Set(plan.tracks.flatMap(({ trackIndex, events }) =>
+      events.filter(event => event.selected && event.fields.tremolo).map(event => trackIndex + ':' + event.id))) : undefined;
+    const result = planGuzheng(plan, request);
+    if (Array.isArray(result?.edits)) for (const edit of result.edits) {
+      const fields = Object.entries(edit?.fields ?? {});
+      if (!fields.length) continue;
+      if (fields.some(([field, value]) =>
+        !Object.hasOwn(requestedFields, field) || !sameGuzhengValue(requestedFields[field], value)) ||
+        (tremoloTargets && !tremoloTargets.has(edit.trackIndex + ':' + edit.eventId))) {
+        P.fail('INVALID_ARGUMENT', 'Performance solver proposed an edit outside the requested intent');
+      }
+    }
+    return result;
+  };
 }
 
 function setMcpTrack({ project, index, changes: { instrument, ...changes }, expectedRevision }) {
@@ -41,13 +61,15 @@ function setMcpTrack({ project, index, changes: { instrument, ...changes }, expe
 async function composeMusic({ project, performance, scene, expectedRevision }, adapters, ctx) {
   if (performance && scene !== undefined) P.fail('INVALID_ARGUMENT', 'Choose either performance or scene');
   if (performance) {
+    const { scope, intent } = performance;
+    const solver = adapters.planGuzheng;
     let snapshot;
     // The shared contract asks only about changed, selected, unlocked inferred fields.
     const verifyInferred = typeof adapters.verifyInferred === 'function' ? entry => adapters.verifyInferred({
       ...entry, source: 'inferred', protected: false, project: snapshot ??= freezeSnapshot(P.copy(project)),
     }, ctx) : undefined;
-    return C.applyGuzhengPerformance(project, { scope: performance.scope, expectedRevision }, {
-      planGuzheng: adapters.planGuzheng, verifyInferred,
+    return C.applyGuzhengPerformance(project, { scope, expectedRevision }, {
+      planGuzheng: intent && typeof solver === 'function' ? planWithIntent(solver, intent) : solver, verifyInferred,
     });
   }
   if (expectedRevision !== undefined && expectedRevision !== project.revision) {
@@ -70,14 +92,8 @@ async function composeMusic({ project, performance, scene, expectedRevision }, a
   return wrapProject(P.setTrack(project, 0, { events: [...track.events, ...result.data] }, expectedRevision));
 }
 
-// Host adapters may provide planGuzheng(plan), composeGuzhengScene({ scene, project }, ctx)
-// and renderGuzheng(project, options, ctx). Private sample providers live in the render worker.
-// Optional synchronous verifyInferred({ project, revision, trackIndex, eventId, field, beat, dur,
-// note, vel, value, source, protected }, ctx) must return true only for a matching trusted record
-// scoped to the current work and caller. The frozen project snapshot is client input, not evidence.
-export function createServer(adapters = {}) {
-  const server = new McpServer({ name: 'aurora-mcp', version: P.VERSION }, { capabilities: { tools: {}, resources: {}, prompts: {} }, instructions: 'Compose music, sound and SFX with five Beethoven-inspired axes. Projects are client-owned immutable values: retain the returned project, pass it to the next tool, and save snapshots for undo/redo. No historical attribution is implied. First inspect get_capabilities and catalog. Rendered WAV is artifact-ready only after successful rendering; queued browser jobs need the user to open their render URL. No universal aesthetic or client compatibility guarantee.' });
-  const register = (name, description, schema, run, readOnly = true) => server.registerTool(name, {
+function toolRegistrar(server) {
+  return (name, description, schema, run, readOnly = true) => server.registerTool(name, {
     description, inputSchema: schema, outputSchema: S.Output,
     annotations: { readOnlyHint: readOnly, destructiveHint: false, idempotentHint: readOnly, openWorldHint: !readOnly },
   }, async (args, ctx) => {
@@ -88,6 +104,88 @@ export function createServer(adapters = {}) {
     }
     catch (error) { return { ...reply('error', { code: error.code || 'INVALID_ARGUMENT', message: error.message }), isError: true }; }
   });
+}
+
+function requireGuzhengScore(project) {
+  if (project.kind !== 'music' || !project.tracks.every(track => track.instrument?.id === GUZHENG_21.id)) {
+    P.fail('GUZHENG_NOT_ENABLED', 'The guzheng service requires a music score containing only guzheng-21 tracks');
+  }
+}
+
+// The host owns caller resolution and transactions for guzhengWorks. Each operation receives the SDK context.
+export function createGuzhengServer(adapters = {}) {
+  const server = new McpServer({ name: 'guzheng-mcp', version: P.VERSION }, {
+    capabilities: { tools: {} },
+    instructions: 'Create, compose, arrange, resize, validate and render guzheng-21 works. Retain the returned workId and project together for the next work operation.',
+  });
+  const register = toolRegistrar(server);
+  const works = adapters.guzhengWorks;
+  const hasWorkMethod = name => typeof works?.[name] === 'function';
+  const canRender = () => hasWorkMethod('current') && typeof adapters.renderGuzheng === 'function';
+  const callWork = (name, input, ctx) => {
+    requireGuzhengScore(input.project);
+    if (!hasWorkMethod(name)) P.fail('GUZHENG_WORKS_UNAVAILABLE', 'The guzheng work service is unavailable');
+    return works[name](input, ctx);
+  };
+  const readWork = async (input, ctx) => {
+    const work = await callWork('current', input, ctx);
+    requireGuzhengScore(work.project);
+    return work;
+  };
+
+  register('get_capabilities', 'Inspect the guzheng instrument and available work and rendering adapters.', obj({}), () => ({
+    version: P.VERSION, axes: P.AXES, limits: P.LIMITS,
+    render: canRender() ? adapters.renderMode || 'host' : 'unavailable',
+    guzheng: {
+      instrument: GUZHENG_21,
+      works: Object.fromEntries(['create', 'compose', 'arrange', 'resize', 'current'].map(name => [name, hasWorkMethod(name)])),
+      render: canRender(),
+    },
+  }));
+  register('create_project', 'Create an empty guzheng-21 work and return its workId and score.', S.GuzhengCreate,
+    (input, ctx) => callWork('create', { project: P.createProject({ ...input, instrument: GUZHENG_21 }) }, ctx), false);
+  register('resize_project', 'Set the length in beats of the current guzheng work.', S.GuzhengWorkResize,
+    (input, ctx) => callWork('resize', input, ctx), false);
+  register('compose_music', 'Compose a scene or arrange a scope of the current work. For note intent, repeat the note scope’s trackIndex and eventId in the intent.', S.GuzhengWorkCompose,
+    ({ scene, performance, ...work }, ctx) => {
+      if (!performance) return callWork('compose', { ...work, scene }, ctx);
+      const { scope, intent } = performance;
+      if (intent?.kind === 'note') {
+        if (scope.trackIndex !== intent.trackIndex || scope.eventId !== intent.eventId) {
+          P.fail('INVALID_ARGUMENT', 'Note intent must match the scoped track and event');
+        }
+        const track = P.track(work.project, scope.trackIndex);
+        if (!track.events.some(event => event.type === 'on' && event.id === scope.eventId)) {
+          P.fail('NOT_FOUND', 'Guzheng event not found on the selected track');
+        }
+      }
+      return callWork('arrange', { ...work, scope, intent }, ctx);
+    }, false);
+  register('validate_project', 'Check the current guzheng score and planned render budget.', S.GuzhengWorkRead,
+    async ({ options, ...input }, ctx) => {
+      const work = await readWork(input, ctx);
+      return { ...work, plan: renderPlan(work.project, options) };
+    });
+  register('render_audio', 'Render a checked current work with the guzheng-21 renderer.', S.GuzhengWorkRead,
+    async ({ options, ...input }, ctx) => {
+      const { project } = await readWork(input, ctx);
+      renderPlan(project, options);
+      if (typeof adapters.renderGuzheng !== 'function') P.fail('GUZHENG_RENDER_UNAVAILABLE', 'This host has no guzheng-21 renderer');
+      return adapters.renderGuzheng(project, options ?? {}, ctx);
+    }, false);
+  register('get_render_result', 'Get the status of a guzheng render job.', obj({ id: z.string().min(1).max(100) }),
+    ({ id }) => adapters.result ? adapters.result(id) : { status: 'unavailable' });
+  return server;
+}
+
+// Host adapters may provide sync planGuzheng(plan, intent?) and composeGuzhengScene({ scene, project }, ctx)
+// and renderGuzheng(project, options, ctx). Private sample providers live in the render worker.
+// Optional synchronous verifyInferred({ project, revision, trackIndex, eventId, field, beat, dur,
+// note, vel, value, source, protected }, ctx) must return true only for a matching trusted record
+// scoped to the current work and caller. The frozen project snapshot is client input, not evidence.
+export function createServer(adapters = {}) {
+  const server = new McpServer({ name: 'aurora-mcp', version: P.VERSION }, { capabilities: { tools: {}, resources: {}, prompts: {} }, instructions: 'Compose music, sound and SFX with five Beethoven-inspired axes. Projects are client-owned immutable values: retain the returned project, pass it to the next tool, and save snapshots for undo/redo. No historical attribution is implied. First inspect get_capabilities and catalog. Rendered WAV is artifact-ready only after successful rendering; queued browser jobs need the user to open their render URL. No universal aesthetic or client compatibility guarantee.' });
+  const register = toolRegistrar(server);
   const capabilities = () => ({ version: P.VERSION, protocol: ['2026-07-28', '2025-11-25', '2025-06-18'], axes: P.AXES, limits: P.LIMITS,
     render: adapters.renderMode || 'unavailable', renderLimits: adapters.renderLimits || P.LIMITS, browserControl: !!adapters.browserCommand,
     timbreInspection: adapters.timbreInspection || 'static',
@@ -105,7 +203,7 @@ export function createServer(adapters = {}) {
   register('get_parameter_schema', `Get all ${P.parameterSchema().length} native-unit parameter definitions, ranges, enums, globals and modulation destinations.`, obj({}), () => ({ parameters: P.parameterSchema() }));
   register('get_preset', 'Get an editable factory synth patch with macro definitions, or a user preset from a client-owned library.', obj({ name: z.string(), library: S.Library.optional() }), a => ({ patch: a.library ? L.userPatch(a.library, a.name) : P.patchFromPreset(a.name) }));
   register('create_project', 'Create a versioned music/sound/SFX project from five creative axes and optional custom patch or guzheng-21 instrument. Then compose_music or set_track to add notes.', S.Create, a => wrapProject(P.createProject(a)));
-  register('compose_music', 'Develop the explicit motif through repetition, transposition, inversion, augmentation or fragmentation. For guzheng-21, set performance.scope for score, section or note arrangements (omit scope for the whole score), or supply a scene to compose original notes on an empty first track.', S.Compose, (a, ctx) => composeMusic(a, adapters, ctx));
+  register('compose_music', 'Develop the explicit motif through repetition, transposition, inversion, augmentation or fragmentation. For guzheng-21, set performance.scope for score, section or note arrangements (omit scope for the whole score). Optionally set performance.intent for tremolo pluck strength or explicit note techniques, or supply a scene to compose original notes on an empty first track.', S.Compose, (a, ctx) => composeMusic(a, adapters, ctx));
   register('design_sound_effect', 'Create impact, whoosh, riser, downer, ambience, UI tone, alarm, footstep or laser with editable notes and filter/pitch automation.', obj({ type: z.enum(C.SFX_TYPES), seconds: z.number().min(0.1).max(30).optional(), title: z.string().max(100).optional(), seed: z.number().int().min(1).max(4294967295).optional(), axes: S.Axes.optional() }), a => wrapProject(C.designSfx(a)));
   register('update_axes', 'Update selected creative axes. Recompose to apply motive/rhythm/harmony/expression to notes; use apply_timbre to map sound controls. Tempo is synchronized; bars change length only when explicitly supplied.', obj({ project: S.Project, axes: S.Axes, expectedRevision: z.number().int().optional() }), a => wrapProject(P.edited(a.project, p => { p.axes = P.axesWithDefaults(Object.fromEntries(Object.keys(P.AXES).map(k => [k, { ...p.axes[k], ...a.axes[k] }]))); if(a.axes.rhythm?.bpm!==undefined)p.globals['global.bpm']=p.axes.rhythm.bpm;if(a.axes.rhythm?.bars!==undefined)p.lengthBeats=p.axes.rhythm.bars*4; }, a.expectedRevision)));
   register('apply_timbre', 'Apply current brightness, attack, release, space and width to a track without replacing its engine or macro definitions.', obj({ project: S.Project, index: S.Index }), a => { const t = a.project.axes.timbre; return wrapProject(P.setParameters(a.project, { 'filter.cutoff': 120 * (16000 / 120) ** t.brightness, 'aenv.a': t.attack, 'aenv.r': t.release, 'reverb.on': t.space > 0, 'reverb.mix': t.space * 0.5, 'voice.spread': t.width }, a.index)); });

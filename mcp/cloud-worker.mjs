@@ -1,7 +1,7 @@
 import { createMcpHandler } from '@modelcontextprotocol/server';
 import { createServer } from './server.mjs';
 import { validateProject, LIMITS } from '../src/creation/project.js';
-import { encodePcmWav, renderPlan, renderProject } from '../src/creation/render.js';
+import { encodePcmWav, renderProject } from '../src/creation/render.js';
 import { extractKey, hashKey } from './licensing/keys.mjs';
 import { handleAdmin } from './licensing/admin.mjs';
 import { configured } from './licensing/config.mjs';
@@ -9,40 +9,21 @@ import { handleInboundEmail } from './licensing/inbound.mjs';
 import { handleWebhook, WEBHOOK_PATH, MAX_WEBHOOK_BYTES } from './licensing/webhook.mjs';
 import { bindGuzhengWork, guzhengDenied, privateGuzhengAccess, sha256, usesGuzheng } from './guzheng/samples.mjs';
 import { guzhengRenderer } from '../src/dsp/guzheng/instrument.js';
+import { boundedBody, budget, CLOUD_BYTES, cloudPlan, keyCall, PRIVATE_OWNER, privateObjectScope, privateRoutes,
+  readPrivateJobRequest, RENDER_FAILURES, revalidateGuzheng, samePrivateScope } from './guzheng/private-host.mjs';
 export { KeyStore } from './licensing/key-store.mjs';
 const UUID = /^[a-f0-9-]{36}$/;
 const CHUNK = 65536, TTL = 3600000;
-// Body aggregation plus SHA-256 must fit the Worker memory budget.
-const CLOUD_BYTES = 32000000;
 const DAILY_REQUESTS = 50000, DAILY_JOBS = 200, DAILY_AUDIO_BYTES = 2000000000;
-async function budget(env, bytes) {
-  const response = await env.BUDGET.get(env.BUDGET.idFromName('daily')).fetch('https://budget/allow', { method:'POST', body:JSON.stringify(bytes === undefined ? {} : {bytes}) });
-  return response.ok;
-}
-function cloudPlan(project, options) { const plan = renderPlan(project, options); if (plan.bytes > CLOUD_BYTES) throw new Error('CLOUD_OUTPUT_LIMIT: choose 24000 Hz, 16-bit or a shorter project; cloud upload limit is 32 MB'); return plan; }
 const json = (data, status = 200) => Response.json(data, { status, headers: { 'cache-control': 'no-store' } });
-const keyStore = (env) => env.KEYS.get(env.KEYS.idFromName('keys'));
-const keyCall = (env, route, hash) => keyStore(env).fetch('https://keys' + route, { method: 'POST', body: JSON.stringify({ hash }) });
-const PRIVATE_OWNER = 'x-aurora-private-owner';
 const PRIVATE_JOB = 'guzheng-private';
+const PRIVATE_HTTPS_JOB = 'guzheng-private-https';
 const PRIVATE_CREATOR_BINDING = 'private-creator-binding';
 const privateResponse = () => json({ error: 'GUZHENG_ACCESS_DENIED' }, 403);
 const loopback = url => ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
-async function revalidateGuzheng(env, hash) {
-  const response = await keyCall(env, '/revalidate-guzheng', hash);
-  return response.ok && (await response.json())?.ok === true;
-}
 const KEY_MESSAGE = 'A purchased Aurora key is required. Send Authorization: Bearer <key> or use /mcp/k/<key>.';
 const keyRejected = (env, error) => json({ error, message: KEY_MESSAGE, ...(configured(env.PURCHASE_URL) ? { purchaseUrl: env.PURCHASE_URL } : {}) }, 401);
 const stub = (env, id) => env.JOBS.get(env.JOBS.idFromName(id));
-async function boundedBody(request, maximum) {
-  const announced = Number(request.headers.get('content-length')); if (announced > maximum) throw new Error('Request exceeds byte budget');
-  const reader = request.body?.getReader(); if (!reader) return new Uint8Array();
-  const parts = []; let size = 0, timer;
-  const timeout = new Promise((_,reject)=>{timer=setTimeout(()=>{reader.cancel().catch(()=>{});reject(new Error('UPLOAD_TIMEOUT: body exceeded 30 seconds'));},30000);});
-  try { for (;;) { const { value, done } = await Promise.race([reader.read(),timeout]); if (done) break; size += value.length; if (size > maximum) { await reader.cancel(); throw new Error('Request exceeds byte budget'); } parts.push(value); } } finally { clearTimeout(timer); }
-  const bytes = new Uint8Array(size); let offset = 0; for (const part of parts) { bytes.set(part, offset); offset += part.length; } return bytes;
-}
 export default {
   // Portaly-specific parsing arrives later; until then every order mail lands in pending.
   async email(message, env, ctx) { await handleInboundEmail(message, env, { parse: () => null }); },
@@ -139,9 +120,12 @@ export class RenderJob {
     }
     return this.handle(request);
   }
-  privateAccess(work) {
+  privateAccess(work, scope) {
     return privateGuzhengAccess(work, {
-      revalidate: hash => revalidateGuzheng(this.env, hash),
+      revalidate: async hash => {
+        if (scope && !samePrivateScope(scope, privateObjectScope(this.env, work.id, this.state.id.toString()))) return false;
+        return revalidateGuzheng(this.env, hash);
+      },
       read: async (name, length) => {
         const object = await this.env.GUZHENG_PRIVATE_SAMPLES.get(name);
         if (!object || object.size !== length) throw guzhengDenied();
@@ -152,17 +136,31 @@ export class RenderJob {
   ownsPrivateId(id) {
     return typeof id === 'string' && this.env.JOBS.idFromName(id).toString() === this.state.id.toString();
   }
-  async renderPrivate(request, { id, project, options, origin, plan }, expiresAt) {
+  async renderPrivate(request, { id, project, options, origin, plan }, expiresAt, binding) {
     try {
-      if (!loopback(new URL(origin)) || !this.ownsPrivateId(id)) throw guzhengDenied();
-      const ownerHash = request.headers.get(PRIVATE_OWNER);
+      const scope = binding?.scope;
+      if ((!scope && !loopback(new URL(origin))) || !this.ownsPrivateId(id)) throw guzhengDenied();
+      const ownerHash = binding?.ownerHash ?? request.headers.get(PRIVATE_OWNER);
+      const kind = scope ? PRIVATE_HTTPS_JOB : PRIVATE_JOB;
       const work = bindGuzhengWork(project, plan, { id, ownerHash, expiresAt });
-      const access = this.privateAccess(work);
+      const access = this.privateAccess(work, scope);
       const attacks = await access.load(id, ownerHash);
-      const result = renderProject(project, options, { renderGuzhengTrack: guzhengRenderer(attacks) });
+      let result;
+      try {
+        result = renderProject(project, options, { renderGuzhengTrack: guzhengRenderer(attacks) });
+      } catch (failure) {
+        // The buyer host has verified this caller, so a score the renderer cannot play is reported as such.
+        if (scope && RENDER_FAILURES.includes(failure?.code)) {
+          return json({ error: failure.code, message: String(failure.message).slice(0, 300) }, 422);
+        }
+        throw failure;
+      }
       const wav = encodePcmWav(result.L, result.R, result.plan.sampleRate, result.plan.bitDepth);
+      const { metrics } = result;
+      // Release the float channels before the WAV is copied into storage: a long piece is near the isolate memory limit.
+      result = undefined;
       const info = { id, status: 'artifact-ready', renderer: 'private-local', expiresAt,
-        bytes: wav.byteLength, sha256: await sha256(wav), metrics: result.metrics };
+        bytes: wav.byteLength, sha256: await sha256(wav), metrics };
       const audioChunks = Math.ceil(wav.byteLength / CHUNK);
       await access.check(id, ownerHash);
       await this.state.storage.transaction(async tx => {
@@ -171,8 +169,9 @@ export class RenderJob {
           const offset = index * CHUNK;
           await tx.put('a' + index, wav.slice(offset, offset + CHUNK));
         }
-        await tx.put(PRIVATE_CREATOR_BINDING, { id, ownerHash, sha256: info.sha256 });
-        await tx.put('job', { kind: PRIVATE_JOB, privateWork: { id, ownerHash, expiresAt }, info, expiresAt, audioChunks });
+        const recordedScope = scope ? { scope } : {};
+        await tx.put(PRIVATE_CREATOR_BINDING, { id, ownerHash, sha256: info.sha256, ...(scope ? { scope, expiresAt } : {}) });
+        await tx.put('job', { kind, ...recordedScope, privateWork: { id, ownerHash, expiresAt, ...recordedScope }, info, expiresAt, audioChunks });
         await tx.setAlarm(expiresAt);
       });
       await access.check(id, ownerHash);
@@ -181,19 +180,27 @@ export class RenderJob {
       return privateResponse();
     }
   }
-  async readPrivate(request, job, route) {
+  async readPrivate(request, job, route, binding) {
     try {
       if (request.method !== 'GET' || (route !== '/status' && route !== '/audio')) return privateResponse();
-      const work = job.privateWork, id = work?.id, ownerHash = request.headers.get(PRIVATE_OWNER);
-      if (!this.ownsPrivateId(id)) throw guzhengDenied();
-      const access = this.privateAccess(work);
+      const scope = binding?.scope;
+      const kind = scope ? PRIVATE_HTTPS_JOB : PRIVATE_JOB;
+      const work = job.privateWork, id = work?.id;
+      const ownerHash = binding?.ownerHash ?? request.headers.get(PRIVATE_OWNER);
+      if (job.kind !== kind || !this.ownsPrivateId(id) ||
+          (scope && (binding.id !== id || !samePrivateScope(job.scope, scope) || !samePrivateScope(work.scope, scope)))) {
+        throw guzhengDenied();
+      }
+      const access = this.privateAccess(work, scope);
       await access.check(id, ownerHash);
 
       // Take the current record and audio from one storage snapshot after access was checked.
       const { info, bytes } = await this.state.storage.transaction(async tx => {
-        const { kind, privateWork, expiresAt, info, audioChunks } = await tx.get('job') ?? {};
+        const { kind: currentKind, scope: currentScope, privateWork, expiresAt, info, audioChunks } = await tx.get('job') ?? {};
         const original = await tx.get(PRIVATE_CREATOR_BINDING);
-        if (kind !== PRIVATE_JOB || privateWork?.id !== id || privateWork.ownerHash !== ownerHash ||
+        if (currentKind !== kind || privateWork?.id !== id || privateWork.ownerHash !== ownerHash ||
+            (scope && (!samePrivateScope(currentScope, scope) || !samePrivateScope(privateWork.scope, scope) ||
+              !samePrivateScope(original?.scope, scope) || original.expiresAt !== expiresAt)) ||
             !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now() ||
             privateWork.expiresAt !== expiresAt || work.expiresAt !== expiresAt ||
             info?.id !== id || info.expiresAt !== expiresAt || info.status !== 'artifact-ready' ||
@@ -229,8 +236,32 @@ export class RenderJob {
       return privateResponse();
     }
   }
+  // Reached only through the buyer host's own JOBS binding. The request must name this
+  // exact object and the deployed origin, and the key must still be an active buyer key.
+  async handlePrivateHost(request, route) {
+    try {
+      const binding = readPrivateJobRequest(request, this.env, this.state.id);
+      if (!binding) return privateResponse();
+      if (route === privateRoutes.create && request.method === 'POST') {
+        const body = await boundedBody(request, LIMITS.jsonBytes + 2000);
+        const { id, project, options = {} } = JSON.parse(new TextDecoder().decode(body));
+        if (id !== binding.id || !usesGuzheng(project) || typeof this.env.GUZHENG_PRIVATE_SAMPLES?.get !== 'function') {
+          return privateResponse();
+        }
+        const plan = cloudPlan(project, options);
+        return this.renderPrivate(request, { id, project, options, plan }, Date.now() + TTL, binding);
+      }
+      if (request.method !== 'GET' || route === privateRoutes.create) return privateResponse();
+      const job = await this.state.storage.get('job');
+      if (!job) return json({ error: 'JOB_EXPIRED_OR_MISSING' }, 404);
+      return this.readPrivate(request, job, route === privateRoutes.status ? '/status' : '/audio', binding);
+    } catch {
+      return privateResponse();
+    }
+  }
   async handle(request) {
     const storage = this.state.storage, url = new URL(request.url);
+    if (Object.values(privateRoutes).includes(url.pathname)) return this.handlePrivateHost(request, url.pathname);
     try {
       if (url.pathname === '/create' && request.method === 'POST') {
         if (await storage.get('job')) return json({ error: 'ALREADY_CREATED' }, 409);
@@ -247,7 +278,8 @@ export class RenderJob {
         await storage.put('job', value); await storage.setAlarm(value.expiresAt); return json({ status: 'queued' }, 201);
       }
       const job = await storage.get('job');
-      if (job && (job.kind === PRIVATE_JOB || Object.hasOwn(job, 'privateWork') || Object.hasOwn(job, 'info'))) {
+      if (job && (job.kind === PRIVATE_JOB || job.kind === PRIVATE_HTTPS_JOB || Object.hasOwn(job, 'scope') ||
+          Object.hasOwn(job, 'privateWork') || Object.hasOwn(job, 'info'))) {
         return this.readPrivate(request, job, url.pathname);
       }
       if (!job || job.expiresAt < Date.now() || !Number.isSafeInteger(job.projectChunks) || job.projectChunks < 1) {

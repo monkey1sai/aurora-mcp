@@ -1,5 +1,5 @@
 // Issue/rotate a buyer key and mail it, recording delivery state. Never throws on mail failure.
-import { buildKeyEmail, sendMail } from './mailer.mjs';
+import { buildKeyEmail, licensingProfile, sendMail } from './mailer.mjs';
 import { hashKey } from './keys.mjs';
 
 const store = (env) => env.KEYS.get(env.KEYS.idFromName('keys'));
@@ -7,7 +7,7 @@ const call = (env, route, body) => store(env).fetch('https://keys/' + route, { m
 const note = (err) => String((err && err.message) || err).slice(0, 100);
 
 async function deliver(env, { orderId, email, key, origin, replacement }) {
-  const mail = buildKeyEmail({ key, endpoint: origin + '/mcp', purchaseUrl: env.PURCHASE_URL, replacement });
+  const mail = buildKeyEmail({ key, endpoint: origin + '/mcp', purchaseUrl: env.PURCHASE_URL, replacement, profile: licensingProfile(env) });
   let detail;
   try {
     await sendMail(env, { to: email, ...mail });

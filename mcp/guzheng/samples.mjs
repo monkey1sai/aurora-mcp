@@ -15,6 +15,8 @@ const SAMPLES = new Map([
   ['72-v1-rr2', [412320, '839036b60f4d98a99f24c7ea6cf33cbfd46269018ef0808a6cafcc8529e778a9']],
   ['74-v1-rr1', [321600, 'ccc9566febee7254735cf7837fd747f5b51cdfbe7fca986c37193ef3b5faea77']],
 ]);
+// Object names as stored in the private bucket, for checking a copy before and after upload.
+export const samplePins = () => [...SAMPLES].map(([id, [bytes, hash]]) => ({ name: id + '.s16le', bytes, sha256: hash }));
 
 export const usesGuzheng = project => project.tracks.some(track => track.instrument?.id === 'guzheng-21');
 export const sha256 = async bytes => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)),

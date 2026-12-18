@@ -38,6 +38,7 @@ const GuzhengInstrument = z.object({
 }).strict();
 const stringNumber = i(1, GUZHENG_21_TUNING.length);
 const hand = z.enum(GUZHENG_HANDS), finger = z.enum(GUZHENG_FINGERS);
+const harmonic = z.object({ partial: i(2, 8) }).strict();
 const technique = value => z.object({
   value, source: z.enum(GUZHENG_FIELD_SOURCES), protected: z.boolean(),
 }).strict().optional();
@@ -54,7 +55,7 @@ const GuzhengFields = z.object({
   vibrato: technique(z.object({ offsetBeats: beat, depthCents: n(0, 200), rateHz: n(0.1, 16) }).strict()),
   tremolo: technique(z.object({ rateHz: n(1, 24) }).strict()),
   glissando: technique(z.object({ direction: z.enum(GUZHENG_DIRECTIONS), toString: stringNumber }).strict()),
-  harmonic: technique(z.object({ partial: i(2, 8) }).strict()),
+  harmonic: technique(harmonic),
   arpeggio: technique(z.object({ group: GuzhengId, order: i(0, 127) }).strict()),
   voice: technique(z.enum(GUZHENG_VOICES)),
 }).strict().describe('Each technique has an explicit value, source and protected flag. Performance planning preserves authored user and score values regardless of the protected flag.');
@@ -80,17 +81,40 @@ export const RenderOptions = z.object({ sampleRate: z.union([z.literal(16000), z
 export const Create = z.object({ title: z.string().min(1).max(100).optional(), kind: z.enum(['music', 'sound', 'sfx']).optional(), seed: i(1, 4294967295).optional(), axes: Axes.optional(), patch: Patch.optional(), instrument: GuzhengInstrument.optional() }).strict();
 export const ProjectInput = z.object({ project: Project }).strict();
 export const Index = i(0, 7).default(0);
+const noteTarget = { trackIndex: i(0, 7), eventId: GuzhengId };
 const GuzhengScope = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('score') }).strict(),
   z.object({ kind: z.literal('section'), startBeat: beat, endBeat: beat, trackIndex: i(0, 7).optional() }).strict(),
-  z.object({ kind: z.literal('note'), trackIndex: i(0, 7), eventId: GuzhengId }).strict(),
+  z.object({ kind: z.literal('note'), ...noteTarget }).strict(),
 ]);
-export const Compose = ProjectInput.extend({
-  performance: z.object({ scope: GuzhengScope.optional() }).strict()
-    .describe('Fill missing techniques or revise host-verified inferred techniques on a score, section or note. Use explicit notation edits to replace authored fields.').optional(),
-  scene: z.string().min(1).max(500).refine(scene => scene.trim().length > 0).optional(),
-  expectedRevision: i(0, 1000000).optional(),
+const guzhengIntent = target => z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('tremolo-pluck'), pluck: z.enum(['soft', 'normal', 'strong']) }).strict()
+    .describe('Change only the pluck strength of selected notes that already have tremolo. Works with score, section or note scope.'),
+  z.object({
+    kind: z.literal('note'), ...target, string: stringNumber.optional(), rightFinger: finger.optional(),
+    leftFinger: finger.optional(), harmonic: harmonic.optional(),
+  }).strict().refine(({ string, rightFinger, leftFinger, harmonic }) =>
+    (string !== undefined || rightFinger !== undefined || leftFinger !== undefined || harmonic !== undefined) &&
+    (harmonic === undefined || string !== undefined),
+  'Specify at least one technique. Harmonic requires an explicit string.')
+    .describe('Change only the specified techniques on an explicit note scope. Supply at least one technique and pair harmonic with string.'),
+]);
+const guzhengPerformance = target => z.object({ scope: GuzhengScope.optional(), intent: guzhengIntent(target).optional() }).strict()
+  .refine(({ scope, intent }) => intent?.kind !== 'note' || scope?.kind === 'note', 'Note intent requires an explicit note scope.')
+  .describe('Fill missing techniques or revise host-verified inferred techniques on a score, section or note. Use explicit notation edits to replace authored fields.');
+const scene = z.string().min(1).max(500).refine(scene => scene.trim().length > 0);
+const expectedRevision = i(0, 1000000).optional();
+export const Compose = ProjectInput.extend({ performance: guzhengPerformance().optional(), scene: scene.optional(), expectedRevision });
+
+export const GuzhengCreate = Create.extend({ kind: z.literal('music').optional() });
+const GuzhengWorkInput = ProjectInput.extend({
+  workId: z.uuidv4().describe('Work ID returned with the current score. Locates a work and does not authorize access.'),
+  expectedRevision,
 });
+export const GuzhengWorkCompose = GuzhengWorkInput.extend({ performance: guzhengPerformance(noteTarget).optional(), scene: scene.optional() })
+  .refine(({ performance, scene }) => (performance === undefined) !== (scene === undefined), 'Supply either scene or performance.');
+export const GuzhengWorkResize = GuzhengWorkInput.extend({ lengthBeats: n(0.05, 720) });
+export const GuzhengWorkRead = GuzhengWorkInput.extend({ options: RenderOptions.optional() });
 export const GuzhengSceneNotes = z.array(NoteEvent.extend({ id: GuzhengId })).min(1).max(8192);
 // Client-owned user preset library (website localStorage shape); contents are sanitised server-side like the website.
 export const Library = z.object({ presets: z.array(z.record(z.string(), z.unknown())).max(500).default([]), favourites: z.array(z.string().max(120)).max(600).default([]) }).strict();

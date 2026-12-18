@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { isDeepStrictEqual } from 'node:util';
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { nodeAdapter } from '../node-adapter.mjs';
-import { createServer } from '../server.mjs';
+import { createGuzhengServer, createServer } from '../server.mjs';
 import { applyGuzhengPerformance } from '../../src/creation/compose.js';
 import { GUZHENG_21, GUZHENG_21_TUNING, GUZHENG_FIELDS } from '../../src/creation/guzheng/contract/score.js';
 import { renderPlan, renderProject, encodePcmWav } from '../../src/creation/render.js';
@@ -14,10 +14,14 @@ const note = (id, beat = 0, guzheng) => ({
 });
 const automation = { type: 'macro', beat: 0, index: 0, value: 0.3 };
 
-async function connect(t, adapters = {}) {
-  const server = createServer(adapters);
+async function connect(t, adapters = {}, { makeServer = createServer, caller } = {}) {
+  const server = makeServer(adapters);
   const client = new Client({ name: 'guzheng-contract-test', version: '1.0.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  if (caller !== undefined) {
+    const send = clientTransport.send.bind(clientTransport);
+    clientTransport.send = (message, options) => send(message, { ...options, authInfo: { clientId: caller } });
+  }
   t.after(async () => { await client.close(); await server.close(); });
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
   const call = (name, args = {}) => client.callTool({ name, arguments: args });
@@ -38,8 +42,271 @@ async function connect(t, adapters = {}) {
   const setTrack = async (project, changes, index = 0) => (await data('set_track', {
     project, index, changes, expectedRevision: project.revision,
   })).project;
-  return { client, data, invoke, fails, create, setTrack };
+  return { client, clientTransport, data, invoke, fails, create, setTrack };
 }
+
+async function requestOnWire(transport, method, params) {
+  const id = 'wire-test:' + method;
+  const receive = transport.onmessage;
+  const { promise, resolve } = Promise.withResolvers();
+  transport.onmessage = (message, extra) => {
+    if (message.id === id) resolve(message);
+    else receive(message, extra);
+  };
+  try {
+    await transport.send({ jsonrpc: '2.0', id, method, ...(params && { params }) });
+    return await promise;
+  } finally {
+    transport.onmessage = receive;
+  }
+}
+
+test('guzheng MCP exposes only the seven dedicated tools and rejects other requests on the wire', { timeout: 5000 }, async t => {
+  const dedicated = await connect(t, {
+    readArtifact: () => assert.fail('Artifacts are not dedicated MCP resources'),
+    registerResources: () => assert.fail('Dedicated MCP must not register legacy resources'),
+  }, { makeServer: createGuzhengServer });
+  const { client, clientTransport } = dedicated;
+  assert.equal(client.getServerVersion().name, 'guzheng-mcp');
+  const { tools } = await client.listTools();
+  assert.deepEqual(tools.map(tool => tool.name).sort(), [
+    'compose_music', 'create_project', 'get_capabilities', 'get_render_result', 'render_audio', 'resize_project', 'validate_project',
+  ]);
+  const compose = tools.find(tool => tool.name === 'compose_music').inputSchema;
+  assert.ok(compose.required.includes('workId'));
+  const { intent } = compose.properties.performance.properties;
+  const noteIntent = (intent.oneOf ?? intent.anyOf).find(v => v.properties.kind.const === 'note');
+  assert.deepEqual(noteIntent.required.slice().sort(), ['eventId', 'kind', 'trackIndex']);
+  assert.equal(noteIntent.additionalProperties, false);
+  assert.equal(client.getServerCapabilities().resources, undefined);
+  assert.equal(client.getServerCapabilities().prompts, undefined);
+  for (const [method, params] of [
+    ['resources/list'], ['resources/templates/list'], ['resources/read', { uri: 'memory://fixture' }],
+    ['prompts/list'], ['prompts/get', { name: 'scene_sound' }],
+  ]) {
+    assert.equal((await requestOnWire(clientTransport, method, params)).error.code, -32601);
+  }
+  const legacy = await connect(t);
+  assert.equal(legacy.client.getServerVersion().name, 'aurora-mcp');
+  const { tools: legacyTools } = await legacy.client.listTools();
+  const dedicatedNames = new Set(tools.map(tool => tool.name));
+  for (const { name } of legacyTools.filter(tool => !dedicatedNames.has(tool.name))) {
+    await assert.rejects(client.callTool({ name, arguments: {} }), /Tool .+ not found/);
+  }
+  assert.ok((await legacy.client.listPrompts()).prompts.some(prompt => prompt.name === 'scene_sound'));
+});
+
+test('guzheng MCP uses current work service results with SDK context and does not advance revisions itself', async t => {
+  const owner = 'fixture-owner';
+  const workId = '11111111-1111-4111-8111-111111111111';
+  const calls = [];
+  const code = (name, message) => Object.assign(new Error(message), { code: name });
+  let saved, readProject, readContext;
+  const noteScope = { kind: 'note', trackIndex: 0, eventId: 'theme' };
+  const intent = { ...noteScope, string: 16, harmonic: { partial: 4 } };
+  const conflict = { code: 'hand-busy', trackIndex: 0, eventId: 'theme', beat: 0,
+    string: 16, action: 'harmonic', remedies: ['change-timing'] };
+  const requireCurrent = (input, ctx) => {
+    if (ctx.http?.authInfo?.clientId !== owner || input.workId !== workId) throw code('WORK_NOT_FOUND', 'Work unavailable for this caller');
+    if (input.project.revision !== saved.project.revision ||
+        (input.expectedRevision !== undefined && input.expectedRevision !== saved.project.revision)) {
+      throw code('REVISION_CONFLICT', 'Stale work');
+    }
+    if (!isDeepStrictEqual(input.project, saved.project)) throw code('WORK_SNAPSHOT_MISMATCH', 'Work snapshot differs');
+  };
+  const adapters = {
+    guzhengWorks: {
+      async create(input, ctx) {
+        calls.push('create');
+        assert.equal(ctx.http.authInfo.clientId, owner);
+        assert.deepEqual(Object.keys(input), ['project']);
+        assert.equal(input.project.revision, 0);
+        assert.equal(input.project.kind, 'music');
+        assert.deepEqual(input.project.tracks[0].instrument, GUZHENG_21);
+        assert.deepEqual(input.project.tracks[0].events, []);
+        return saved = { workId, project: input.project };
+      },
+      async compose(input, ctx) {
+        calls.push('compose');
+        requireCurrent(input, ctx);
+        assert.equal(input.scene, '山間古箏');
+        assert.equal(input.expectedRevision, 0);
+        const project = structuredClone(saved.project);
+        project.revision++;
+        project.tracks[0].events = [{ ...note('theme'), note: 74 }];
+        return saved = { workId, project };
+      },
+      async arrange(input, ctx) {
+        calls.push('arrange');
+        requireCurrent(input, ctx);
+        assert.deepEqual(input.scope, noteScope);
+        assert.deepEqual(input.intent, intent);
+        assert.equal(input.expectedRevision, undefined);
+        return { ...saved, status: 'conflict', plan: { scope: noteScope }, conflicts: [conflict] };
+      },
+      async resize(input, ctx) {
+        calls.push('resize');
+        requireCurrent(input, ctx);
+        assert.equal(input.lengthBeats, 8);
+        const project = { ...saved.project, lengthBeats: input.lengthBeats, revision: saved.project.revision + 1 };
+        return saved = { workId, project };
+      },
+      async current(input, ctx) {
+        calls.push('current');
+        requireCurrent(input, ctx);
+        assert.ok(!Object.hasOwn(input, 'options'));
+        readProject = structuredClone(saved.project);
+        readContext = ctx;
+        return { workId, project: readProject };
+      },
+    },
+    renderGuzheng(project, options, ctx) {
+      calls.push('render');
+      assert.equal(project, readProject);
+      assert.equal(ctx, readContext);
+      assert.deepEqual(options, { sampleRate: 16000 });
+      return { id: 'dedicated-job', status: 'queued' };
+    },
+    result(id) {
+      assert.equal(id, 'dedicated-job');
+      return { id, status: 'artifact-ready' };
+    },
+    planGuzheng() { assert.fail('Dedicated MCP must not replan'); },
+    composeGuzhengScene() { assert.fail('Dedicated MCP must not recompose'); },
+    render() { assert.fail('Dedicated MCP must not use the Aurora renderer'); },
+  };
+  const session = await connect(t, adapters, { makeServer: createGuzhengServer, caller: owner });
+  const { data, invoke, fails } = session;
+  const created = await data('create_project', { title: '第一首', axes: { rhythm: { bars: 1 } } });
+  assert.deepEqual(created, saved);
+  const composed = await data('compose_music', { ...created, expectedRevision: 0, scene: '山間古箏' });
+  assert.deepEqual(composed, saved);
+  const arranged = await invoke('compose_music', { ...composed, performance: { scope: noteScope, intent } });
+  assert.deepEqual(arranged, { status: 'conflict', data: { ...composed, status: 'conflict', plan: { scope: noteScope }, conflicts: [conflict] } });
+  const resized = await data('resize_project', { ...composed, lengthBeats: 8 });
+  assert.deepEqual(resized, saved);
+  assert.equal(resized.project.revision, composed.project.revision + 1);
+  const validated = await data('validate_project', resized);
+  assert.deepEqual(validated, { ...resized, plan: renderPlan(resized.project) });
+  assert.deepEqual(await data('render_audio', { ...resized, options: { sampleRate: 16000 } }), { id: 'dedicated-job', status: 'queued' });
+  assert.deepEqual(await data('get_render_result', { id: 'dedicated-job' }), { id: 'dedicated-job', status: 'artifact-ready' });
+  assert.deepEqual(calls, ['create', 'compose', 'arrange', 'resize', 'current', 'current', 'render']);
+
+  const beforeStale = structuredClone(saved);
+  await fails('resize_project', { ...composed, lengthBeats: 10 }, 'REVISION_CONFLICT');
+  await fails('compose_music', { ...composed, expectedRevision: composed.project.revision,
+    performance: { scope: noteScope, intent } }, 'REVISION_CONFLICT');
+  await fails('compose_music', { ...resized, expectedRevision: composed.project.revision,
+    performance: { scope: noteScope, intent } }, 'REVISION_CONFLICT');
+  assert.deepEqual(saved, beforeStale);
+  await fails('validate_project', { ...resized, expectedRevision: 0 }, 'REVISION_CONFLICT');
+  const forged = structuredClone(resized);
+  forged.project.tracks[0].events[0].guzheng = { string: marked(16, 'inferred', false) };
+  await fails('render_audio', forged, 'WORK_SNAPSHOT_MISMATCH');
+  await fails('compose_music', { ...forged, performance: { scope: noteScope, intent } }, 'WORK_SNAPSHOT_MISMATCH');
+  const other = await connect(t, adapters, { makeServer: createGuzhengServer, caller: 'fixture-other' });
+  await other.fails('render_audio', resized, 'WORK_NOT_FOUND');
+  await other.fails('resize_project', { ...resized, lengthBeats: 9 }, 'WORK_NOT_FOUND');
+  assert.equal(calls.filter(method => method === 'render').length, 1);
+  assert.deepEqual(saved, resized);
+});
+
+test('dedicated note intent identifies exactly one note on its scoped track before arrange', async t => {
+  const legacy = await connect(t);
+  const project = await legacy.setTrack(await legacy.create(), { events: [note('shared'), note('first', 1)] });
+  project.tracks.push({ ...project.tracks[0], events: [note('shared'), note('second', 1)] });
+  const work = { workId: '11111111-1111-4111-8111-111111111111', project, expectedRevision: project.revision };
+  const scope = { kind: 'note', trackIndex: 1, eventId: 'shared' };
+  const intent = { ...scope, rightFinger: 'index' };
+  const received = [];
+  const { invoke, fails } = await connect(t, { guzhengWorks: {
+    arrange(input) {
+      received.push(input);
+      return { status: 'unchanged', project: input.project, workId: input.workId };
+    },
+  } }, { makeServer: createGuzhengServer });
+
+  for (const performance of [
+    { intent }, { scope: { kind: 'score' }, intent },
+    { scope: { kind: 'section', startBeat: 0, endBeat: 2 }, intent },
+    { scope: { kind: 'note', eventId: 'shared' }, intent },
+    { scope: { kind: 'note', trackIndex: 1 }, intent },
+    ...[
+      { kind: 'note', rightFinger: 'index' },
+      { kind: 'note', rightFinger: 'index', trackIndex: 1 },
+      { kind: 'note', rightFinger: 'index', eventId: 'shared' },
+      scope,
+      { ...intent, extra: true }, { ...scope, harmonic: { partial: 4 } },
+      { ...scope, kind: 'tremolo-pluck', pluck: 'soft' },
+    ].map(intent => ({ scope, intent })),
+    ...[
+      { eventId: 'bad id' }, { eventId: 'a'.repeat(65) },
+      { trackIndex: -1 }, { trackIndex: 0.5 }, { trackIndex: 8 },
+    ].map(target => ({ scope: { ...scope, ...target }, intent: { ...intent, ...target } })),
+  ]) await fails('compose_music', { ...work, performance });
+  for (const mismatch of [{ trackIndex: 0 }, { eventId: 'second' }]) {
+    await fails('compose_music', { ...work, performance: { scope, intent: { ...intent, ...mismatch } } }, 'INVALID_ARGUMENT');
+  }
+  for (const [target, code] of [
+    [{ eventId: 'first' }, 'NOT_FOUND'], [{ eventId: 'absent' }, 'NOT_FOUND'], [{ trackIndex: 2 }, 'INVALID_ARGUMENT'],
+  ]) {
+    await fails('compose_music', { ...work, performance: {
+      scope: { ...scope, ...target }, intent: { ...intent, ...target },
+    } }, code);
+  }
+  assert.deepEqual(received, []);
+
+  for (const performance of [
+    { scope, intent },
+    { scope: { kind: 'section', startBeat: 0, endBeat: 1 }, intent: { kind: 'tremolo-pluck', pluck: 'soft' } },
+    { scope: { kind: 'score' }, intent: { kind: 'tremolo-pluck', pluck: 'strong' } },
+  ]) {
+    await invoke('compose_music', { ...work, performance });
+    assert.deepEqual(received.shift(), { ...work, ...performance });
+  }
+  assert.deepEqual(received, []);
+});
+
+test('guzheng MCP rejects invalid work input and requires dedicated work and render adapters', async t => {
+  const legacy = await connect(t);
+  const project = await legacy.create();
+  const work = { workId: '11111111-1111-4111-8111-111111111111', project };
+  const fallback = () => assert.fail('Dedicated MCP must never fall back to a legacy adapter');
+  const dedicated = { makeServer: createGuzhengServer };
+  const { data, fails } = await connect(t, { render: fallback, planGuzheng: fallback, composeGuzhengScene: fallback }, dedicated);
+  const { guzheng } = await data('get_capabilities');
+  assert.deepEqual(guzheng.works, { create: false, compose: false, arrange: false, resize: false, current: false });
+  assert.equal(guzheng.render, false);
+  await fails('create_project', { kind: 'sfx' });
+  await fails('create_project', { title: '試作', project });
+  await fails('create_project', { caller: 'impostor' });
+  await fails('create_project', {}, 'GUZHENG_WORKS_UNAVAILABLE');
+  await fails('compose_music', { ...work, caller: 'impostor', scene: '試作' });
+  await fails('compose_music', { ...work, scene: '    ' });
+  await fails('compose_music', { ...work, scene: '試作', performance: {} });
+  await fails('compose_music', work);
+  await fails('compose_music', { ...work, performance: { intent: { kind: 'note', string: 16 } } });
+  await fails('compose_music', { ...work, scene: '試作' }, 'GUZHENG_WORKS_UNAVAILABLE');
+  await fails('compose_music', { ...work, performance: {} }, 'GUZHENG_WORKS_UNAVAILABLE');
+  await fails('resize_project', { ...work, lengthBeats: 721 });
+  await fails('resize_project', { ...work, lengthBeats: 8 }, 'GUZHENG_WORKS_UNAVAILABLE');
+  await fails('validate_project', { project });
+  await fails('validate_project', { ...work, workId: 'not-a-work' });
+  await fails('validate_project', { ...work, expectedRevision: -1 });
+  await fails('validate_project', { ...work, project: { ...project, version: '0.9.0' } });
+  const synth = (await legacy.data('create_project')).project;
+  await fails('validate_project', { ...work, project: synth }, 'GUZHENG_NOT_ENABLED');
+  await fails('render_audio', { ...work, project: { ...project, tracks: [...project.tracks, ...synth.tracks] } }, 'GUZHENG_NOT_ENABLED');
+  await fails('validate_project', work, 'GUZHENG_WORKS_UNAVAILABLE');
+  await fails('render_audio', work, 'GUZHENG_WORKS_UNAVAILABLE');
+  assert.deepEqual(await data('get_render_result', { id: 'fixture' }), { status: 'unavailable' });
+
+  const noRenderer = await connect(t, {
+    guzhengWorks: { async current(input) { assert.deepEqual(input, work); return work; } },
+    render: fallback,
+  }, dedicated);
+  await noRenderer.fails('render_audio', work, 'GUZHENG_RENDER_UNAVAILABLE');
+});
 
 test('instrument selection is explicit and old preset, score, tools and render stay compatible', async t => {
   let legacyRenders = 0;
@@ -292,6 +559,118 @@ test('performance scopes retain unselected context and only commit inferred tech
   await fails('compose_music', { project, performance: { scope: { kind: 'score', trackIndex: 1 } } });
 });
 
+test('MCP discovers and forwards immutable performance intent only for the current call', async t => {
+  const calls = [];
+  const { client, create, setTrack, invoke } = await connect(t, {
+    planGuzheng(...args) {
+      const [plan, intent] = args;
+      calls.push(args);
+      if (!intent) return { edits: [], conflicts: [] };
+      assert.ok(Object.isFrozen(intent));
+      if (intent.harmonic) assert.ok(Object.isFrozen(intent.harmonic));
+      const { kind, ...fields } = intent;
+      const edits = plan.tracks.flatMap(({ trackIndex, events }) => events
+        .filter(event => event.selected && (kind === 'note' || event.fields.tremolo))
+        .map(({ id }) => ({ trackIndex, eventId: id, fields })));
+      return { edits, conflicts: [] };
+    },
+  });
+  const { tools } = await client.listTools();
+  const performanceSchema = tools.find(tool => tool.name === 'compose_music').inputSchema.properties.performance;
+  assert.ok(!performanceSchema.required?.includes('intent'));
+  const { intent: advertised } = performanceSchema.properties;
+  const variants = advertised.oneOf ?? advertised.anyOf;
+  assert.deepEqual(variants.map(variant => variant.properties.kind.const), ['tremolo-pluck', 'note']);
+  assert.ok(variants.every(variant => variant.additionalProperties === false));
+  assert.deepEqual(variants[0].properties.pluck.enum, ['soft', 'normal', 'strong']);
+  assert.equal(variants[1].properties.string.maximum, 21);
+  assert.equal(variants[1].properties.harmonic.properties.partial.maximum, 8);
+
+  const tremolo = { tremolo: marked({ rateHz: 7 }) };
+  const events = [
+    { ...note('theme', 0, tremolo), vel: 0.67 }, { ...note('harmonic', 0.5), note: 74 },
+    { ...note('boundary', 1, tremolo), vel: 0.71 }, automation,
+  ];
+  const project = await setTrack(await create(), { events });
+  const arrange = performance => invoke('compose_music', { project, performance, expectedRevision: project.revision });
+  const section = { kind: 'section', startBeat: 0, endBeat: 1 };
+  const noteScope = { kind: 'note', trackIndex: 0, eventId: 'harmonic' };
+  const cases = [
+    [{ scope: section, intent: { kind: 'tremolo-pluck', pluck: 'soft' } }, [0], { pluck: 'soft' }],
+    [{ intent: { kind: 'tremolo-pluck', pluck: 'strong' } }, [0, 2], { pluck: 'strong' }],
+    [{ scope: { ...noteScope, eventId: 'boundary' }, intent: { kind: 'tremolo-pluck', pluck: 'normal' } }, [2], { pluck: 'normal' }],
+    [{ scope: noteScope, intent: { kind: 'note', string: 16, rightFinger: 'index', leftFinger: 'thumb', harmonic: { partial: 4 } } },
+      [1], { string: 16, rightFinger: 'index', leftFinger: 'thumb', harmonic: { partial: 4 } }],
+  ];
+  for (const [performance, indices, fields] of cases) {
+    const result = await arrange(performance);
+    assert.equal(result.status, 'applied');
+    const expected = structuredClone(project);
+    expected.revision++;
+    for (const index of indices) {
+      Object.assign(expected.tracks[0].events[index].guzheng ??= {}, Object.fromEntries(Object.entries(fields)
+        .map(([field, value]) => [field, marked(value, 'inferred', false)])));
+    }
+    assert.deepEqual(result.data.project, expected);
+    assert.ok(!Object.hasOwn(result.data.plan, 'intent'));
+    assert.deepEqual(calls.at(-1)[1], performance.intent);
+    assert.deepEqual(calls.at(-1)[0].scope, performance.scope ?? { kind: 'score' });
+  }
+  const unchanged = await arrange({});
+  assert.equal(unchanged.status, 'unchanged');
+  assert.deepEqual(unchanged.data.project, project);
+  assert.deepEqual(calls.map(args => args.length), [2, 2, 2, 2, 1]);
+});
+
+test('MCP rejects invalid performance intents and leaves scores atomic on intent conflicts', async t => {
+  const scope = { kind: 'note', trackIndex: 0, eventId: 'theme' };
+  const harmonic = { kind: 'note', string: 11, harmonic: { partial: 4 } };
+  const conflict = { code: 'unplayable-pitch', trackIndex: 0, eventId: 'theme', beat: 0,
+    string: 11, action: 'harmonic', remedies: ['choose-string'] };
+  let calls = 0, proposal;
+  const { create, setTrack, invoke, fails } = await connect(t, {
+    planGuzheng() { calls++; return proposal; },
+  });
+  const project = await setTrack(await create(), { events: [
+    { ...note('theme', 0, { tremolo: marked({ rateHz: 7 }), pluck: marked('normal', 'user', false) }), note: 74 },
+    note('plain', 1),
+  ] });
+  const tremolo = { kind: 'tremolo-pluck', pluck: 'soft' };
+  const invalid = [
+    { intent: null }, { intent: { kind: 'other' } }, { intent: { ...tremolo, pluck: 'none' } },
+    { intent: { ...tremolo, pluck: 0.48 } }, { intent: { ...tremolo, rateHz: 20 } },
+    { intent: { kind: 'note', string: 16 } }, { scope: { kind: 'score' }, intent: harmonic },
+    { scope: { kind: 'section', startBeat: 0, endBeat: 1 }, intent: harmonic },
+    ...[{ kind: 'note' }, { ...harmonic, string: 22 }, { ...harmonic, string: 1.5 },
+      { kind: 'note', harmonic: { partial: 4 } }, { ...harmonic, harmonic: { partial: 9 } },
+      { ...harmonic, harmonic: { partial: 4, source: 'inferred' } }, { ...harmonic, eventId: 'theme' },
+      { ...harmonic, trackIndex: 0, eventId: 'theme' },
+      { ...harmonic, protected: false }, { ...harmonic, rightFinger: 'sixth' },
+    ].map(intent => ({ scope, intent })),
+  ];
+  for (const performance of invalid) await fails('compose_music', { project, performance });
+  await fails('compose_music', { project, performance: { scope, intent: tremolo }, expectedRevision: project.revision - 1 }, 'REVISION_CONFLICT');
+  assert.equal(calls, 0);
+
+  const arrange = intent => invoke('compose_music', { project, performance: { scope, intent } });
+  const edit = (eventId, fields) => ({ trackIndex: 0, eventId, fields });
+  proposal = { edits: [edit('theme', { string: 11 })], conflicts: [conflict] };
+  const unplayable = await arrange(harmonic);
+  assert.equal(unplayable.status, 'conflict');
+  assert.deepEqual(unplayable.data.conflicts, [conflict]);
+  assert.deepEqual(unplayable.data.project, project);
+  proposal = { edits: [edit('theme', { pluck: 'soft' })], conflicts: [] };
+  const authored = await arrange(tremolo);
+  assert.equal(authored.status, 'conflict');
+  assert.deepEqual(authored.data.conflicts.map(({ code }) => code), ['protected-field']);
+  assert.deepEqual(authored.data.project, project);
+
+  for (const proposed of [edit('theme', { pluck: 'soft', tremolo: { rateHz: 10 } }), edit('plain', { pluck: 'soft' })]) {
+    proposal = { edits: [proposed], conflicts: [] };
+    await fails('compose_music', { project, performance: { intent: tremolo } }, 'INVALID_ARGUMENT', /outside the requested intent/);
+  }
+});
+
 test('performance conflicts leave the complete score and revision intact', async t => {
   const conflict = { code: 'hand-busy', trackIndex: 0, eventId: 'theme', beat: 0,
     string: 11, action: 'bend', remedies: ['change-fingering', 'change-timing'] };
@@ -496,6 +875,7 @@ test('explicitly unconfigured adapters report recoverable availability errors', 
   const { guzheng } = await data('get_capabilities');
   assert.deepEqual(guzheng, { instrument: GUZHENG_21, performance: false, sceneComposition: false, render: false });
   await fails('compose_music', { project, performance: {} }, 'GUZHENG_PERFORMANCE_UNAVAILABLE');
+  await fails('compose_music', { project, performance: { intent: { kind: 'tremolo-pluck', pluck: 'soft' } } }, 'GUZHENG_PERFORMANCE_UNAVAILABLE');
   await fails('compose_music', { project, scene: '雨後留白' }, 'GUZHENG_COMPOSITION_UNAVAILABLE');
   await fails('render_audio', { project }, 'GUZHENG_RENDER_UNAVAILABLE');
   assert.throws(() => renderProject(project), { code: 'GUZHENG_RENDER_UNAVAILABLE' });

@@ -118,13 +118,15 @@ const ROUTES = {
   },
 
   // Reached only through the application-owned KEYS binding. Leave usage and alarms untouched.
-  async '/revalidate-guzheng'(txn, { hash }) {
+  // A caller that names an order is answered only for the current buyer key of that order.
+  async '/revalidate-guzheng'(txn, { hash, orderId }) {
     const rejected = () => json({ error: 'KEY_INVALID' }, 401);
     if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) return rejected();
     const rec = await activeRecord(txn, hash);
     if (!rec || (rec.expiresAt !== undefined && (!Number.isSafeInteger(rec.expiresAt) || rec.expiresAt <= Date.now()))) {
       return rejected();
     }
+    if (orderId !== undefined && (rec.kind !== 'buyer' || !isText(orderId) || rec.orderId !== orderId)) return rejected();
     const index = rec.kind === 'buyer' && isText(rec.orderId) ? 'order:' + rec.orderId
       : rec.kind === 'owner' && rec.orderId === null ? 'owner' : null;
     return index && await txn.get(index) === hash ? json({ ok: true }) : rejected();
