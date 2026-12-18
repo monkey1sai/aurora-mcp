@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import worker, { AdmissionBudget, GuzhengWorks, KeyStore, RenderJob } from '../guzheng-commerce/buyer-worker.mjs';
 import { buildKeyEmail, licensingProfile } from '../licensing/mailer.mjs';
-import { CLOUD_FRAMES, frameLimit } from '../guzheng/private-host.mjs';
+import { CLOUD_FRAMES, frameLimit, renderLimits } from '../guzheng/private-host.mjs';
 import { hashKey } from '../licensing/keys.mjs';
 import { Storage } from './fake-storage.mjs';
 
@@ -37,8 +37,13 @@ test('deploy config is a separate, buyer-only guzheng Worker', () => {
   assert.ok(Number.isInteger(config.limits.cpu_ms) && config.limits.cpu_ms > 30000 && config.limits.cpu_ms <= 300000);
   for (const absent of ['workflows', 'env', 'assets', 'build', 'services', 'triggers']) assert.ok(!(absent in config), absent);
   // No secret may live in the config: only names that are safe to publish.
-  assert.deepEqual(Object.keys(config.vars).sort(), ['GUZHENG_PRIVATE_ORIGIN', 'KEY_MAIL_RENDER_NOTE', 'MAIL_FROM', 'MCP_INSTALL_NAME',
+  assert.deepEqual(Object.keys(config.vars).sort(), ['GUZHENG_MAX_RENDER_FRAMES', 'GUZHENG_PRIVATE_ORIGIN', 'KEY_MAIL_RENDER_NOTE', 'MAIL_FROM', 'MCP_INSTALL_NAME',
     'PORTALY_PRODUCT_ID', 'PRODUCT_NAME', 'PRODUCT_TAG', 'PUBLIC_ORIGIN', 'PURCHASE_URL']);
+  // Keys can travel in request addresses, so no log of them is kept.
+  assert.deepEqual(config.observability, { enabled: false }); assert.equal(config.logpush, false);
+  // The deployed render size stays at the conservative value until a larger one is measured on Cloudflare.
+  assert.equal(config.vars.GUZHENG_MAX_RENDER_FRAMES, '2880000');
+  assert.deepEqual(renderLimits(config.vars), { frames: 2880000, outputBytes: 32000000, maxSeconds: { 16000: 180, 24000: 120, 44100: 65, 48000: 60 } });
   const text = readFileSync(path.join(root, 'wrangler.guzheng.jsonc'), 'utf8');
   for (const word of ['guzheng.test', '-local', 'acceptance', 'bootstrap', 'trial', 'Workflow']) assert.ok(!text.toLowerCase().includes(word.toLowerCase()), word);
 });
@@ -94,6 +99,10 @@ test('key mail wording follows the store profile and Aurora stays the default', 
       assert.equal(body.includes('claude mcp remove guzheng'), replacement);
     }
   }
+  // The mail states the render lengths of the deployed limit, and offers the header before the address with the key.
+  const note = config.vars.KEY_MAIL_RENDER_NOTE, { maxSeconds } = renderLimits(config.vars);
+  assert.ok(note.includes(`48000 Hz 約 ${maxSeconds[48000]} 秒`) && note.includes(`24000 Hz 約 ${maxSeconds[24000]} 秒`));
+  assert.ok(note.indexOf('Authorization') > 0 && note.indexOf('Authorization') < note.indexOf('/k/') && note.includes('請勿分享'));
   // A name that could break out of the printed shell command is ignored.
   for (const bad of ['guzheng; rm -rf ~', 'Guzheng', '-x', 'a b', 'x'.repeat(33), '']) assert.equal(licensingProfile({ MCP_INSTALL_NAME: bad }).installName, 'aurora', bad);
   assert.equal(licensingProfile({ PRODUCT_NAME: 'line\nbreak' }).brand, 'Aurora MCP');
@@ -145,6 +154,10 @@ const call = async (env, key, name, args = {}) => {
   return status === 200 ? body.result.structuredContent : { http: status, body };
 };
 const keyIn = mail => /aur_[A-Za-z0-9_-]{43}/.exec(mail.text)[0];
+// Storage of one stand-in object, and the counters the admin page and the budget read.
+const objectStorage = (binding, name) => { binding.get(binding.idFromName(name)); return binding.instances.get(binding.idFromName(name).toString()).state.storage; };
+const rendersToday = async env => (await (await env.KEYS.get(env.KEYS.idFromName('keys')).fetch('https://keys/list', { method: 'POST', body: '{}' })).json()).keys[0].today.jobs;
+const siteCounter = async env => objectStorage(env.BUDGET, 'daily').get('counter');
 const buy = async (env, sent, orderId) => { assert.deepEqual(await (await hook(env, 'paid', orderId)).json(), { status: 'issued' }); return keyIn(sent.at(-1)); };
 
 test('payment notice issues one key per order; other products and bad signatures do nothing', () => withMail(async sent => {
@@ -253,23 +266,81 @@ test('a render too long for one isolate is refused before any quota is spent', (
   for (const [value, limit] of [['2880000', 2880000], ['16000', 16000], ['15999', CLOUD_FRAMES], ['5400001', CLOUD_FRAMES], ['abc', CLOUD_FRAMES], ['', CLOUD_FRAMES], ['1e6', 1000000], ['1.5', CLOUD_FRAMES]]) {
     assert.equal(frameLimit({ GUZHENG_MAX_RENDER_FRAMES: value }), limit, value);
   }
-  const usage = async env => (await (await env.KEYS.get(env.KEYS.idFromName('keys')).fetch('https://keys/list', { method: 'POST', body: '{}' })).json()).keys[0].today.jobs;
-  const piece = async (env, key) => {
+  const piece = async (env, key, lengthBeats) => {
     const created = await call(env, key, 'create_project', { axes: { rhythm: { bpm: 40, bars: 16 } } });
-    const resized = await call(env, key, 'resize_project', { workId: created.data.workId, project: created.data.project, lengthBeats: 100 });
+    const resized = await call(env, key, 'resize_project', { workId: created.data.workId, project: created.data.project, lengthBeats });
     const composed = await call(env, key, 'compose_music', { workId: created.data.workId, project: resized.data.project, scene: '長夜' });
     return { workId: created.data.workId, project: composed.data.project };
   };
-  const env = makeEnv(), key = await buy(env, sent, 'order-long'), long = await piece(env, key);
-  // 150 s of music: 48 kHz 16-bit fits the 32 MB download limit but not the memory of one isolate.
-  for (const options of [{ sampleRate: 48000, bitDepth: 16 }, { sampleRate: 44100, bitDepth: 16 }]) {
-    const refused = await call(env, key, 'render_audio', { ...long, options });
-    assert.equal(refused.status, 'error'); assert.equal(refused.data.code, 'RESOURCE_LIMIT'); assert.match(refused.data.message, /sampleRate 24000/);
+  const env = makeEnv(), key = await buy(env, sent, 'order-long');
+  const capabilities = (await call(env, key, 'get_capabilities')).data;
+  assert.deepEqual(capabilities.renderLimits, renderLimits(config.vars));
+  assert.match(capabilities.render, /180 s at 16000 Hz, 120 s at 24000 Hz, 65 s at 44100 Hz, 60 s at 48000 Hz/);
+  // 75 s of music plus the default 2 s tail: fits 24 kHz, not 44.1 or 48 kHz. 150 s fits only 16 kHz.
+  const medium = await piece(env, key, 50), long = await piece(env, key, 100);
+  for (const [work, options] of [[medium, { sampleRate: 48000, bitDepth: 16 }], [medium, { sampleRate: 44100 }], [long, { sampleRate: 24000 }], [long, {}]]) {
+    const refused = await call(env, key, 'render_audio', { ...work, options });
+    assert.equal(refused.status, 'error'); assert.equal(refused.data.code, 'RESOURCE_LIMIT', JSON.stringify(options));
+    assert.match(refused.data.message, /60 s at 48000 Hz/); assert.match(refused.data.message, /Lower sampleRate or shorten the piece/);
   }
-  assert.equal(await usage(env), 0);
+  assert.equal(await rendersToday(env), 0); assert.equal((await siteCounter(env))?.jobs ?? 0, 0);
   const tight = makeEnv({ GUZHENG_MAX_RENDER_FRAMES: '48000' }), tightKey = await buy(tight, sent, 'order-tight');
-  const refused = await call(tight, tightKey, 'render_audio', { ...await piece(tight, tightKey), options: { sampleRate: 16000, bitDepth: 16 } });
-  assert.equal(refused.data.code, 'RESOURCE_LIMIT'); assert.equal(await usage(tight), 0);
+  const refused = await call(tight, tightKey, 'render_audio', { ...await piece(tight, tightKey, 50), options: { sampleRate: 16000, bitDepth: 16 } });
+  assert.equal(refused.data.code, 'RESOURCE_LIMIT'); assert.equal(await rendersToday(tight), 0);
+}));
+
+test('a full site budget does not cost the key a render, and a key at its limit does not use the site budget', () => withMail(async sent => {
+  const env = makeEnv(), key = await buy(env, sent, 'order-budget');
+  const created = await call(env, key, 'create_project', { axes: { rhythm: { bpm: 120, bars: 1 } } });
+  const { workId } = created.data;
+  const project = (await call(env, key, 'compose_music', { workId, project: created.data.project, scene: '短句' })).data.project;
+  const render = () => call(env, key, 'render_audio', { workId, project, options: { sampleRate: 16000, bitDepth: 16, tailSeconds: 0.5 } });
+  const day = new Date().toISOString().slice(0, 10);
+  const site = objectStorage(env.BUDGET, 'daily'), keyStore = objectStorage(env.KEYS, 'keys');
+
+  // The site has no render left today.
+  const requests = (await siteCounter(env)).requests;
+  await site.put('counter', { day, requests, jobs: 200, bytes: 0 });
+  const full = await render();
+  assert.equal(full.status, 'error'); assert.equal(full.data.code, 'DAILY_RENDER_BUDGET');
+  assert.equal(await rendersToday(env), 0);
+  assert.equal((await siteCounter(env)).jobs, 200);
+  // The site is out of audio bytes for a render of this size.
+  await site.put('counter', { day, requests, jobs: 0, bytes: 2000000000 - 100 });
+  assert.equal((await render()).data.code, 'DAILY_RENDER_BUDGET'); assert.equal(await rendersToday(env), 0);
+
+  // The key has used its ten renders: the site counters are left alone.
+  await site.put('counter', { day, requests, jobs: 7, bytes: 1000 });
+  const hash = await hashKey(key), usage = await keyStore.get('usage:' + hash);
+  await keyStore.put('usage:' + hash, { ...usage, day, jobs: 10 });
+  const spent = await render();
+  assert.equal(spent.data.code, 'KEY_DAILY_JOBS');
+  const after = await siteCounter(env);
+  assert.equal(after.jobs, 7); assert.equal(after.bytes, 1000);
+
+  // Looking never reserves; a reservation without the flag is the unchanged Aurora behaviour.
+  const budget = body => env.BUDGET.get(env.BUDGET.idFromName('daily')).fetch('https://budget/allow', { method: 'POST', body: JSON.stringify(body) });
+  for (let look = 0; look < 3; look++) assert.deepEqual(await (await budget({ bytes: 5000, peek: true })).json(), { status: 'available' });
+  assert.equal((await siteCounter(env)).jobs, 7);
+  assert.deepEqual(await (await budget({ bytes: 5000 })).json(), { status: 'reserved' });
+  assert.deepEqual([(await siteCounter(env)).jobs, (await siteCounter(env)).bytes], [8, 6000]);
+  assert.equal((await budget({ bytes: 5000, peek: 'yes' })).status, 200); assert.equal((await siteCounter(env)).jobs, 9);
+}));
+
+test('a render job that stops before answering is reported as interrupted, not as a denial', () => withMail(async sent => {
+  const env = makeEnv(), key = await buy(env, sent, 'order-interrupted');
+  const created = await call(env, key, 'create_project', { axes: { rhythm: { bpm: 120, bars: 1 } } });
+  const { workId } = created.data;
+  const project = (await call(env, key, 'compose_music', { workId, project: created.data.project, scene: '短句' })).data.project;
+  const jobs = env.JOBS;
+  env.JOBS = { idFromName: jobs.idFromName, get: () => ({ fetch: async () => { throw new Error('Durable Object exceeded its memory limit and was reset'); } }) };
+  const interrupted = await call(env, key, 'render_audio', { workId, project, options: { sampleRate: 16000, bitDepth: 16 } });
+  assert.equal(interrupted.status, 'error'); assert.equal(interrupted.data.code, 'GUZHENG_RENDER_INTERRUPTED');
+  assert.match(interrupted.data.message, /used one daily render/); assert.ok(!interrupted.data.message.includes('memory limit'));
+  assert.equal(await rendersToday(env), 1);
+  // A job object that answers with a refusal is still a denial.
+  env.JOBS = { idFromName: jobs.idFromName, get: () => ({ fetch: async () => Response.json({ error: 'GUZHENG_ACCESS_DENIED' }, { status: 403 }) }) };
+  assert.equal((await call(env, key, 'render_audio', { workId, project, options: { sampleRate: 16000, bitDepth: 16 } })).data.code, 'GUZHENG_ACCESS_DENIED');
 }));
 
 test('audio belongs to the key that rendered it', { skip: !bank && 'requires the isolated CC0 PCM test bank' }, () => withMail(async sent => {
@@ -292,6 +363,38 @@ test('audio belongs to the key that rendered it', { skip: !bank && 'requires the
   assert.equal((await fetchAudio(keyA, '', { 'x-aurora-private-work': id })).status, 403);
   assert.equal((await call(env, keyB, 'get_render_result', { id })).data.code, 'GUZHENG_ACCESS_DENIED');
   assert.equal((await call(env, keyA, 'get_render_result', { id })).data.sha256, sha256);
+  // The download is streamed from storage one chunk at a time, and every chunk is checked before it is sent.
+  const stored = objectStorage(env.JOBS, id), record = await stored.get('job');
+  assert.ok(record.audioChunks > 2); assert.equal(record.chunkDigests.byteLength, record.audioChunks * 32);
+  for (const copy of await Promise.all([fetchAudio(keyA), fetchAudio(keyA)])) {
+    assert.equal(copy.headers.get('content-length'), String(bytes));
+    assert.equal(createHash('sha256').update(new Uint8Array(await copy.arrayBuffer())).digest('hex'), sha256);
+  }
+  const download = async () => {
+    const response = await fetchAudio(keyA);
+    return response.status !== 200 ? response.status : response.arrayBuffer().then(() => 'complete', () => 'cut short');
+  };
+  const middle = await stored.get('a1'), changed = Uint8Array.from(middle);
+  changed[7] ^= 1;
+  await stored.put('a1', changed); assert.equal(await download(), 'cut short');
+  await stored.put('a1', middle.subarray(1)); assert.equal(await download(), 'cut short');
+  await stored.delete('a1'); assert.equal(await download(), 'cut short');
+  await stored.put('a1', middle); assert.equal(await download(), 'complete');
+  const head = await stored.get('a0'), altered = Uint8Array.from(head);
+  altered[50] ^= 1;
+  await stored.put('a0', altered); assert.equal(await download(), 403);
+  await stored.put('a0', head);
+  const last = 'a' + (record.audioChunks - 1), tail = await stored.get(last);
+  await stored.delete(last); assert.equal(await download(), 403);
+  assert.equal((await call(env, keyA, 'get_render_result', { id })).data.code, 'GUZHENG_ACCESS_DENIED');
+  await stored.put(last, tail);
+  await stored.put('a' + record.audioChunks, new Uint8Array(1)); assert.equal(await download(), 403);
+  await stored.delete('a' + record.audioChunks);
+  for (const chunkDigests of [undefined, record.chunkDigests.subarray(1), new Uint8Array(record.chunkDigests.length + 32)]) {
+    await stored.put('job', { ...record, chunkDigests }); assert.equal(await download(), 403);
+  }
+  await stored.put('job', { ...record, expiresAt: Date.now() - 1 }); assert.equal(await download(), 403);
+  await stored.put('job', record); assert.equal(await download(), 'complete');
   // The public Aurora job routes on the same object never serve a buyer job.
   const job = env.JOBS.get(env.JOBS.idFromName(id));
   for (const route of ['/audio', '/status', '/project']) assert.equal((await job.fetch('https://job' + route)).status, 403, route);

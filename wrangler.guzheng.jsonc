@@ -13,9 +13,11 @@
   "keep_vars": true,
   // Audio is rendered inside the RenderJob object. The 30 s default CPU budget is too small for a long piece;
   // 300000 ms is the documented maximum and needs the Workers Paid plan. Measured cost and the untested
-  // memory margin are in docs/mcp/guzheng-listing-and-delivery.md, section 10. A render is also capped at
-  // 5,400,000 frames in code; add "GUZHENG_MAX_RENDER_FRAMES" to vars to lower that cap.
+  // memory margin are in docs/mcp/guzheng-listing-and-delivery.md, section 10.
   "limits": { "cpu_ms": 300000 },
+  // Buyers may connect with the key in the address (/mcp/k/<key>), and stored logs would keep those addresses.
+  "observability": { "enabled": false },
+  "logpush": false,
   "durable_objects": {
     "bindings": [
       { "name": "KEYS", "class_name": "KeyStore" },
@@ -36,7 +38,11 @@
     "PRODUCT_NAME": "古箏 MCP",
     "PRODUCT_TAG": "古箏 MCP",
     "MCP_INSTALL_NAME": "guzheng",
-    "KEY_MAIL_RENDER_NOTE": "渲染在伺服器完成。下載音檔：用瀏覽器開啟回傳的 downloadUrl 再加上「/k/你的金鑰」，或帶同一個 Authorization 標頭下載；音檔保留一小時。"
+    // Largest render in frames (music plus tail). 2,880,000 is 60 s at 48 kHz, 120 s at 24 kHz. Raise it only
+    // after the concurrent long-render check in the handbook passes on Cloudflare; code never goes above 5,400,000.
+    // KEY_MAIL_RENDER_NOTE states the same lengths: change both together.
+    "GUZHENG_MAX_RENDER_FRAMES": "2880000",
+    "KEY_MAIL_RENDER_NOTE": "渲染在伺服器完成。單次渲染長度（含尾音）上限：48000 Hz 約 60 秒、24000 Hz 約 120 秒。下載音檔：請帶同一個 Authorization 標頭向回傳的 downloadUrl 下載；工具無法設定標頭時，才用瀏覽器開啟 downloadUrl 加上「/k/你的金鑰」，這個網址含有金鑰，會留在瀏覽紀錄，請勿分享。音檔保留一小時。"
   },
   "ratelimits": [{ "name": "LIMITER", "namespace_id": "7801", "simple": { "limit": 60, "period": 60 } }],
   "r2_buckets": [{ "binding": "GUZHENG_PRIVATE_SAMPLES", "bucket_name": "guzheng-private-samples" }]

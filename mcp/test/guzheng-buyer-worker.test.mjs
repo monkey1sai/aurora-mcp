@@ -108,7 +108,7 @@ test('guzheng buyer Worker in local workerd', { skip, timeout: 900000 }, async t
   for (const name of pcm) await samples.put(name, await readFile(path.join(bank, name)));
   const buyerMails = () => mails.filter(mail => !mail.to.includes('owner@example.test'));
   const keys = async () => (await admin('list')).body;
-  const options = { sampleRate: 48000, bitDepth: 24, tailSeconds: 3 };
+  const full = { sampleRate: 48000, bitDepth: 24, tailSeconds: 3 }, options = full;
   const state = {};
 
   await t.test('health, unknown routes and the disabled owner key', async () => {
@@ -246,7 +246,7 @@ test('guzheng buyer Worker in local workerd', { skip, timeout: 900000 }, async t
     Object.assign(state, { workId, project, plan: current.data.plan });
   });
 
-  const renderAndFetch = async (label, workId, project) => {
+  const renderAndFetch = async (label, workId, project, options = full) => {
     const planned = (await call(state.keyA, 'validate_project', { workId, project, options })).data.plan;
     const started = Date.now();
     const rendered = await call(state.keyA, 'render_audio', { workId, project, options });
@@ -268,7 +268,7 @@ test('guzheng buyer Worker in local workerd', { skip, timeout: 900000 }, async t
     const bytes = new Uint8Array(await response.arrayBuffer());
     assert.equal(bytes.length, planned.bytes); assert.equal(sha256(bytes), job.sha256);
     assert.deepEqual(wavHeader(bytes), { riff: 'RIFF', wave: 'WAVE', fmt: 'fmt ', data: 'data', format: 1, channels: 2,
-      sampleRate: 48000, bitDepth: 24, dataBytes: planned.frames * 6, riffBytes: bytes.length - 8 });
+      sampleRate: options.sampleRate, bitDepth: 24, dataBytes: planned.frames * 6, riffBytes: bytes.length - 8 });
     let peak = 0;
     for (let at = 44; at + 2 < bytes.length; at += 3) peak = Math.max(peak, Math.abs((bytes[at + 2] << 24 >> 8) | (bytes[at + 1] << 8) | bytes[at]));
     assert.ok(peak > 8388607 * 0.01, 'audible audio');
@@ -286,19 +286,55 @@ test('guzheng buyer Worker in local workerd', { skip, timeout: 900000 }, async t
     assert.equal((await audio(job.id, { suffix: '/k/' + state.keyB })).status, 403);
   });
 
-  await t.test('render about 100 seconds at 48 kHz 24-bit stereo', async () => {
-    const created = await call(state.keyA, 'create_project', { title: 'Long piece', axes: { rhythm: { bpm: 40, bars: 16 } } });
-    let { workId, project } = created.data;
-    project = (await call(state.keyA, 'resize_project', { workId, project, lengthBeats: 67 })).data.project;
-    project = (await call(state.keyA, 'compose_music', { workId, project, scene: '江上清風，緩緩流動' })).data.project;
-    const { bytes } = await renderAndFetch('long', workId, project);
-    assert.ok(Math.abs((bytes.length - 44) / 6 / 48000 - 103.5) < 0.01);
+  const piece = async (title, bpm, lengthBeats, scene) => {
+    const created = await call(state.keyA, 'create_project', { title, axes: { rhythm: { bpm, bars: 16 } } });
+    const { workId } = created.data;
+    let project = (await call(state.keyA, 'resize_project', { workId, project: created.data.project, lengthBeats })).data.project;
+    project = (await call(state.keyA, 'compose_music', { workId, project, scene })).data.project;
+    return { workId, project };
+  };
+  const rendersOfA = async () => (await keys()).keys.find(entry => entry.orderId === 'order-A').today.jobs;
 
-    // Same duration with six times the notes, as a heavier case for the CPU estimate.
-    const dense = await call(state.keyA, 'create_project', { title: 'Dense piece', axes: { rhythm: { bpm: 240, bars: 16 } } });
-    let denseProject = (await call(state.keyA, 'resize_project', { workId: dense.data.workId, project: dense.data.project, lengthBeats: 400 })).data.project;
-    denseProject = (await call(state.keyA, 'compose_music', { workId: dense.data.workId, project: denseProject, scene: '急雨，請加入搖指' })).data.project;
-    await renderAndFetch('long-dense', dense.data.workId, denseProject);
+  await t.test('the deployed render limit: 60 s at 48 kHz, 120 s at 24 kHz, longer is refused without using quota', async () => {
+    assert.equal(config.vars.GUZHENG_MAX_RENDER_FRAMES, '2880000');
+    const capabilities = (await call(state.keyA, 'get_capabilities')).data;
+    assert.deepEqual(capabilities.renderLimits, { frames: 2880000, outputBytes: 32000000, maxSeconds: { 16000: 180, 24000: 120, 44100: 65, 48000: 60 } });
+    assert.match(capabilities.render, /60 s at 48000 Hz/);
+
+    // 100.5 s of music plus a 3 s tail.
+    const long = await piece('Long piece', 40, 67, '江上清風，緩緩流動');
+    const before = await rendersOfA();
+    const refused = await call(state.keyA, 'render_audio', { ...long, options: full });
+    assert.equal(refused.status, 'error'); assert.equal(refused.data.code, 'RESOURCE_LIMIT');
+    assert.match(refused.data.message, /103\.5 s at 48000 Hz.*60 s at 48000 Hz/);
+    assert.equal(await rendersOfA(), before);
+    const half = { ...full, sampleRate: 24000 };
+    const { bytes } = await renderAndFetch('long-24k', long.workId, long.project, half);
+    assert.ok(Math.abs((bytes.length - 44) / 6 / 24000 - 103.5) < 0.01);
+
+    // Exactly at the limit: 57 s of music plus a 3 s tail at 48 kHz.
+    const edge = await piece('Limit piece', 40, 38, '月下獨坐');
+    const atLimit = await renderAndFetch('limit-48k', edge.workId, edge.project);
+    assert.equal((atLimit.bytes.length - 44) / 6, 2880000);
+    const over = await call(state.keyA, 'render_audio', { ...edge, options: { ...full, tailSeconds: 3.01 } });
+    assert.equal(over.data.code, 'RESOURCE_LIMIT');
+    Object.assign(state, { long, edge, half });
+  });
+
+  await t.test('two long renders at once and two downloads of one file at once', async () => {
+    const { long, edge, half, keyA } = state;
+    const [first, second] = await Promise.all([
+      call(keyA, 'render_audio', { ...long, options: half }), call(keyA, 'render_audio', { ...edge, options: full })]);
+    assert.equal(first.status, 'artifact-ready'); assert.equal(second.status, 'artifact-ready');
+    assert.notEqual(first.data.id, second.data.id);
+    for (const job of [first.data, second.data]) {
+      const copies = await Promise.all([audio(job.id, { key: keyA }), audio(job.id, { key: keyA })]);
+      for (const copy of copies) {
+        assert.equal(copy.status, 200);
+        const bytes = new Uint8Array(await copy.arrayBuffer());
+        assert.equal(bytes.length, job.bytes); assert.equal(sha256(bytes), job.sha256);
+      }
+    }
   });
 
   await t.test('another valid key cannot read the first key\'s work, job status or audio', async () => {
@@ -350,7 +386,7 @@ test('guzheng buyer Worker in local workerd', { skip, timeout: 900000 }, async t
     let today = await usage();
     assert.equal(today.jobs, 10); assert.equal(today.requests, 13);
     // Other keys are unaffected by this key's render quota.
-    assert.equal((await keys()).keys.find(entry => entry.orderId === 'order-A').today.jobs, 3);
+    assert.equal((await keys()).keys.find(entry => entry.orderId === 'order-A').today.jobs, 5);
     for (let request = today.requests; request < 500; request++) assert.equal((await rpc(key, 'tools/list')).status, 200, 'request ' + request);
     const limited = await rpc(key, 'tools/list');
     assert.equal(limited.status, 429); assert.equal(limited.body.error, 'KEY_DAILY_REQUESTS');
@@ -399,6 +435,37 @@ test('guzheng buyer Worker in local workerd', { skip, timeout: 900000 }, async t
     // Other buyers keep working.
     assert.equal((await rpc(state.keyB, 'tools/list')).status, 200);
   });
+});
+
+// What the owner would set after measuring on Cloudflare: the built-in ceiling. Kept as the local
+// capacity reference for about 100 seconds at 48 kHz 24-bit.
+test('with the limit raised to the ceiling, about 100 seconds at 48 kHz 24-bit renders', { skip, timeout: 600000 }, async t => {
+  const worker = await startWorker({ PORTALY_WEBHOOK_SECRET: SECRET, RESEND_API_KEY: 'synthetic-mail-key', ADMIN_TOKEN: ADMIN, OWNER_EMAIL: 'owner@example.test',
+    GUZHENG_MAX_RENDER_FRAMES: '5400000' });
+  t.after(() => worker.mf.dispose());
+  const { mails } = worker, { hook, order, call, audio } = client(worker);
+  const samples = await worker.mf.getR2Bucket('GUZHENG_PRIVATE_SAMPLES');
+  for (const name of (await readdir(bank)).filter(name => name.endsWith('.s16le'))) await samples.put(name, await readFile(path.join(bank, name)));
+  assert.equal((await hook('paid', order('order-capacity', 'capacity@example.test'))).status, 200);
+  const key = keyIn(mails.at(-1)), options = { sampleRate: 48000, bitDepth: 24, tailSeconds: 3 };
+  assert.equal((await call(key, 'get_capabilities')).data.renderLimits.frames, 5400000);
+  for (const [label, bpm, lengthBeats, scene] of [['long', 40, 67, '江上清風，緩緩流動'], ['long-dense', 240, 400, '急雨，請加入搖指']]) {
+    const created = await call(key, 'create_project', { title: label, axes: { rhythm: { bpm, bars: 16 } } });
+    const { workId } = created.data;
+    let project = (await call(key, 'resize_project', { workId, project: created.data.project, lengthBeats })).data.project;
+    project = (await call(key, 'compose_music', { workId, project, scene })).data.project;
+    const started = Date.now();
+    const rendered = await call(key, 'render_audio', { workId, project, options });
+    const wallMs = Date.now() - started;
+    assert.equal(rendered.status, 'artifact-ready', JSON.stringify(rendered).slice(0, 300));
+    const job = rendered.data, response = await audio(job.id, { key });
+    assert.equal(response.status, 200);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    assert.equal(bytes.length, job.bytes); assert.equal(sha256(bytes), job.sha256);
+    assert.ok(Math.abs((bytes.length - 44) / 6 / 48000 - (label === 'long' ? 103.5 : 103)) < 0.01);
+    t.diagnostic(JSON.stringify({ render: label, frames: (bytes.length - 44) / 6, bytes: bytes.length,
+      notes: project.tracks[0].events.filter(event => event.type === 'on').length, requestWallMs: wallMs, dspMs: Math.round(job.metrics.renderMs) }));
+  }
 });
 
 test('payment notices answer 503 until the Worker is configured', { skip, timeout: 120000 }, async t => {

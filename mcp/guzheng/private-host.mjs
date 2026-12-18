@@ -8,11 +8,18 @@ import { guzhengDenied, sha256, usesGuzheng } from './samples.mjs';
 
 // Body aggregation plus SHA-256 must fit the Worker memory budget.
 export const CLOUD_BYTES = 32000000;
-// Rendering holds about 16 bytes of float audio per frame plus the finished WAV in one 128 MB isolate.
-// 5,400,000 frames (112 s at 48 kHz, or the full 180 s at 24 kHz) is the largest size exercised locally;
-// GUZHENG_MAX_RENDER_FRAMES can only lower it.
+// Rendering holds about 16 bytes of float audio per frame plus the finished WAV in one 128 MB isolate,
+// which other render jobs may share. 5,400,000 frames (112 s at 48 kHz) is the largest size exercised
+// locally and is the ceiling in code; GUZHENG_MAX_RENDER_FRAMES can only lower it, and the deployed
+// config does until a larger size has been measured on Cloudflare.
 export const CLOUD_FRAMES = 5400000;
 export const frameLimit = env => { const wanted = Number(env?.GUZHENG_MAX_RENDER_FRAMES); return Number.isInteger(wanted) && wanted >= 16000 && wanted <= CLOUD_FRAMES ? wanted : CLOUD_FRAMES; };
+const RATES = [16000, 24000, 44100, 48000];
+// Longest render (music plus tail) each sample rate allows under the frame limit, in whole seconds.
+export const renderLimits = env => {
+  const frames = frameLimit(env);
+  return { frames, outputBytes: CLOUD_BYTES, maxSeconds: Object.fromEntries(RATES.map(rate => [rate, Math.min(180, Math.floor(frames / rate))])) };
+};
 export const PRIVATE_OWNER = 'x-aurora-private-owner';
 const PRIVATE_WORK = 'x-aurora-private-work';
 const PRIVATE_ORIGIN = 'x-aurora-private-origin';
@@ -44,8 +51,9 @@ export async function boundedBody(request, maximum) {
   const bytes = new Uint8Array(size); let offset = 0; for (const part of parts) { bytes.set(part, offset); offset += part.length; } return bytes;
 }
 
-export async function budget(env, bytes) {
-  const response = await env.BUDGET.get(env.BUDGET.idFromName('daily')).fetch('https://budget/allow', { method:'POST', body:JSON.stringify(bytes === undefined ? {} : {bytes}) });
+// peek asks whether a render of this size would fit today without reserving it.
+export async function budget(env, bytes, { peek = false } = {}) {
+  const response = await env.BUDGET.get(env.BUDGET.idFromName('daily')).fetch('https://budget/allow', { method:'POST', body:JSON.stringify(bytes === undefined ? {} : peek ? {bytes, peek: true} : {bytes}) });
   return response.ok;
 }
 
@@ -130,22 +138,36 @@ async function admitted(env, request) {
 function requestAdapters(env, scope, ownerHash) {
   const delivery = id => ({
     downloadUrl: scope.origin + '/jobs/' + id + '/audio',
-    download: 'GET downloadUrl with the same Authorization header, or open downloadUrl + "/k/<your key>" in a browser. Only the key that rendered this job can fetch it before expiresAt.',
+    download: 'GET downloadUrl with the same Authorization header. Only when a header cannot be sent: open downloadUrl + "/k/<your key>" in a browser; that address contains the key, so never share or publish it. Only the key that rendered this job can fetch it before expiresAt.',
   });
+  const limits = renderLimits(env);
+  const lengths = Object.entries(limits.maxSeconds).map(([rate, seconds]) => `${seconds} s at ${rate} Hz`).join(', ');
+  const full = coded.bind(null, 'DAILY_RENDER_BUDGET', 'DAILY_RENDER_BUDGET: daily render quota reached; retry tomorrow UTC');
   return {
-    renderMode: 'guzheng-cloud: rendered on the server; download the WAV with the same key',
+    renderMode: `guzheng-cloud: rendered on the server; download the WAV with the same key. Longest render including tail: ${lengths}`,
+    renderLimits: limits,
     async renderGuzheng(project, options = {}) {
       const plan = cloudPlan(project, options);
       // Refused before any quota is spent.
-      if (plan.frames > frameLimit(env)) throw coded('RESOURCE_LIMIT', `RESOURCE_LIMIT: ${plan.seconds.toFixed(1)} s at ${plan.sampleRate} Hz is too long to render here; use sampleRate 24000 or a shorter piece`);
+      if (plan.frames > limits.frames) throw coded('RESOURCE_LIMIT', `RESOURCE_LIMIT: ${plan.seconds.toFixed(1)} s at ${plan.sampleRate} Hz is too long to render here. Longest render including tail: ${lengths}. Lower sampleRate or shorten the piece`);
       if (!usesGuzheng(project)) throw guzhengDenied();
       if (!await revalidateGuzheng(env, ownerHash).catch(() => false)) throw guzhengDenied();
+      // The shared daily budget is looked at first, so a full site does not cost this key one of its renders.
+      if (!await budget(env, plan.bytes, { peek: true })) throw full();
       const reserved = await keyCall(env, '/reserve-job', ownerHash);
       if (reserved.status === 429) throw coded('KEY_DAILY_JOBS', 'KEY_DAILY_JOBS: daily render quota for this key reached; retry tomorrow UTC');
       if (!reserved.ok) throw guzhengDenied();
-      if (!await budget(env, plan.bytes)) throw coded('DAILY_RENDER_BUDGET', 'DAILY_RENDER_BUDGET: daily render quota reached; retry tomorrow UTC');
+      // Only another render taking the last place between the look and this reservation can fail here.
+      if (!await budget(env, plan.bytes)) throw full();
       const id = crypto.randomUUID();
-      const response = await privateJobCall(env, scope, id, ownerHash, privateRoutes.create, JSON.stringify({ id, project, options }));
+      let response;
+      try {
+        response = await privateJobCall(env, scope, id, ownerHash, privateRoutes.create, JSON.stringify({ id, project, options }));
+      } catch (failure) {
+        if (failure?.code === 'GUZHENG_ACCESS_DENIED') throw failure;
+        // The job object stopped before answering (for example it ran out of memory). Access was already granted.
+        throw coded('GUZHENG_RENDER_INTERRUPTED', `GUZHENG_RENDER_INTERRUPTED: the server stopped before this render finished and it used one daily render. Try a lower sampleRate or a shorter piece (longest render including tail: ${lengths})`);
+      }
       if (response.status === 422) {
         const failure = await response.json().catch(() => null);
         if (RENDER_FAILURES.includes(failure?.error)) throw coded(failure.error, String(failure.message || failure.error).slice(0, 300));

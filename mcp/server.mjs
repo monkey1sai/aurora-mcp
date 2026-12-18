@@ -136,6 +136,8 @@ export function createGuzhengServer(adapters = {}) {
   register('get_capabilities', 'Inspect the guzheng instrument and available work and rendering adapters.', obj({}), () => ({
     version: P.VERSION, axes: P.AXES, limits: P.LIMITS,
     render: canRender() ? adapters.renderMode || 'host' : 'unavailable',
+    // A host that renders within tighter bounds than the project limits says so here.
+    ...(adapters.renderLimits ? { renderLimits: adapters.renderLimits } : {}),
     guzheng: {
       instrument: GUZHENG_21,
       works: Object.fromEntries(['create', 'compose', 'arrange', 'resize', 'current'].map(name => [name, hasWorkMethod(name)])),
