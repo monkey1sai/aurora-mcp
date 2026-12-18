@@ -47,7 +47,7 @@ Aurora Worker（aurora-mcp）
 買家把端點與金鑰加進 AI 用戶端
         │  POST /mcp（Authorization: Bearer <金鑰>，或 /mcp/k/<金鑰>）
         ▼
-古箏 Worker：驗金鑰 → 七個古箏工具（建立、作曲、改段落、改長度、驗證、渲染、查渲染結果）
+古箏 Worker：驗金鑰 → 七個古箏工具（查能力、建立、作曲與寫譜、改長度、讀譜與驗證、渲染、查渲染結果）
         │  渲染在伺服器完成，取樣從 R2 私有桶讀取
         ▼
 買家用同一把金鑰下載 WAV：GET /jobs/<工作編號>/audio，帶 Authorization 標頭（保留一小時）
@@ -63,7 +63,7 @@ Aurora Worker（aurora-mcp）
 | 訂單與金鑰 | 只有 Aurora 商品的訂單、買家信箱、金鑰雜湊 | 只有古箏商品的訂單編號、買家信箱、金鑰雜湊、狀態、寄送狀態（`KEYS`） |
 | 古箏訂單經過時 | **不保存任何東西**；只在日誌留一行 `portaly webhook forwarded: status=<狀態碼>` | 見上 |
 | 用量 | Aurora 自己的每日額度 | 每把金鑰每日用量、全站每日額度（`KEYS`、`BUDGET`） |
-| 作品 | Aurora 自己的 | 每張訂單一個作品空間，記錄每件作品的版次與內容摘要（`WORKS`）；樂譜本身由買家的 AI 用戶端保存 |
+| 作品 | Aurora 自己的 | 每張訂單一個作品空間，`WORKS` 保存最新版樂譜、版次、內容摘要與推定欄位的依據。舊作首次補存需提供原譜。 |
 | 音檔 | Aurora 自己的 | 每次渲染一個物件，WAV 保留一小時後自動刪除（`JOBS`） |
 | 取樣 | 無 | R2 私有桶 `guzheng-private-samples`（十個檔） |
 | 金鑰明文 | 不保存 | 不保存；只在寄信那一刻存在，重寄就是換發新金鑰 |
@@ -421,6 +421,27 @@ curl.exe -s -i https://guzheng-mcp.xshiujj.workers.dev/admin/api/list
      { "mcpServers": { "guzheng": { "url": "https://guzheng-mcp.xshiujj.workers.dev/mcp", "headers": { "Authorization": "Bearer <金鑰>" } } } }
      ```
    加好後，用戶端應列出七個工具：`get_capabilities`、`create_project`、`resize_project`、`compose_music`、`validate_project`、`render_audio`、`get_render_result`。
+
+   **買家寫譜與讀回**
+
+   1. 讀 `get_capabilities.writing` 的範例與 `noteSchema`。用 `create_project` 建立樂曲，記下 `workId`。用 `compose_music` 送出下列範例，代入自己的作品編號與目前的 `project.revision`。
+
+      ```json
+      {
+        "workId": "<作品編號>",
+        "expectedRevision": 0,
+        "notes": [
+          {"id":"first","note":62,"beat":0,"dur":0.6,"vel":0.7,"techniques":{"string":11,"damp":{"offsetBeats":0.5,"hand":"left"}}},
+          {"id":"next","note":62,"beat":2,"dur":1,"vel":0.7,"techniques":{"string":11,"bend":{"points":[{"offsetBeats":0.5,"cents":100}]}}}
+        ]
+      }
+      ```
+
+   2. 以 `validate_project` 傳入 `{"workId":"<作品編號>","readScore":true}` 可讀回目前的譜與版次。技法在 `project.tracks[0].events[].guzheng`，每個欄位有值、來源和保護狀態。若舊作回 `GUZHENG_ORIGINAL_REQUIRED`，請以 `compose_music` 傳入 `workId`、`restoreScore:true`、`expectedRevision` 與當時最後收到的完整 `project`。舊資料只存摘要，無原譜無法還原。通過身分、版次及雜湊核對才補存，版次維持原值。舊操作帶原譜也能照常使用。
+      **同弦餘音**會持續 4.5 秒，音長結束後仍可能在響。這段時間內再用同一弦，前後任一音有按滑、揉弦或需按弦的非空弦音高，就要像範例一樣在前音加 `techniques.damp`。從前音起算，`offsetBeats` 不得超過音長。止音後到下一次撥弦或按弦，取較早者，至少留 0.24 秒。非空弦音高或第 0 拍就開始的按滑會提前 0.065 秒按弦。秒數乘以 BPM 再除以 60 即為拍數。若出現 `string-busy`，請依訊息中的前音 ID 和弦號調整止音，或拉開時間、改弦。
+   3. 局部改奏仍用 `compose_music`。例如把 `notes` 換成 `[{"id":"first","techniques":{"pluck":"soft"}}]` 並帶最新版次。相同 ID 只改指定欄位，技法給 `null` 即移除。新 ID 需完整音符。伺服器將整批送入求解器，一次成功只寫一次且版次加一。版次過期、輸入錯誤、無法演奏都不寫入。請按訊息調整指定音的音高、技法或時間後再送。琶音各音用同拍與同一組名，`order` 從 0 起，每級延後 0.15 拍，請預留延遲和音長。
+   4. 用最新的 `workId`、原樣 `project` 與相同 `options` 先呼叫 `validate_project` 確認 `conflicts` 為空，再呼叫 `render_audio`。兩者都依 `renderLimits` 檢查含尾音的總長，超限不扣渲染次數。寫譜與讀譜各算一次請求。每日每把金鑰 500 次請求、10 次渲染，UTC 零點重設，音檔保留一小時。
+
 8. 試作一首。對 AI 說：
    > 請用 guzheng 的工具作一首大約 30 秒、「山間夜雨」意境的古箏獨奏，渲染成 WAV，然後把 downloadUrl 給我。
 9. 下載 WAV，應能播放並聽到古箏：
@@ -561,6 +582,7 @@ npx wrangler@4.133.0 rollback <要回去的 Version ID> --config wrangler.guzhen
 - 預期：顯示已回復到該版本。回復後再跑一次 `deployments status`，確認生效的就是你指定的版本，然後再做一次第 5 節的檢查。
 - 注意：每次 `secret put` 也會產生新版本。回到某個 secret 設定之前的版本，那個 secret 在該版本就不存在；回復後請用第 5 節「設定 secrets 之後」的檢查確認，缺了就重新 `secret put`。
 - 回復版本不會還原已經寫入的資料（金鑰、作品、用量）。
+- 寫譜版沿用現有 `WORKS`，無需新增類別、繫結、設定或資料遷移。回復舊版後，舊版對作品的下一次寫入會再度只保存摘要。回復前請讓買家保留最新版完整樂譜，以便日後補存。
 
 ### 9.3 關閉轉送
 
@@ -673,12 +695,10 @@ Aurora 自己出問題而原因不明時，用第一種（回復版本），因�
 - **經 Aurora 轉送的通知在古箏端沒有來源位址，全部共用同一個限流計數，合計每分鐘 60 筆。** 超過時古箏回 429，Aurora 原樣回 429；Portaly 收到 429 會不會重送，未證實。外部請求一定帶來源位址，外人耗不到這個計數。平時不受影響；辦大量促銷之前要重新評估，漏掉的訂單用 CSV 補發（第 7 節）。
 - 古箏只接受付款訂單的金鑰，沒有擁有者金鑰、試用或免購買入口。你自己要用，也得有一筆訂單（或用 CSV 為自己補發一筆）。
 - 金鑰的格式與 Aurora 相同（`aur_` 開頭），但兩邊互不通用。
-- 作品紀錄不會自動清除（每件作品只有版次與摘要，很小）；退款後紀錄仍留著但無法存取。
+- 作品紀錄不會自動清除。寫譜版保存每件作品的最新版完整樂譜，儲存用量會隨作品數量和譜面大小增加。退款後紀錄仍留著但無法存取。
 - 音檔只保留一小時，過期要重新渲染（再扣一次額度）。
 - 已經開始的渲染失敗或中斷也扣額度（超過長度上限或全站額度已滿而被拒絕則不扣），所以開賣前務必先確認第 6 節的渲染能成功。
-- **樂譜只存在買家的 AI 用戶端。** 伺服器只記每件作品目前的版次與內容摘要，用來拒絕過期或被改過的樂譜（`REVISION_CONFLICT`），沒有保存樂譜本身，也無法把最新版本交還給買家。因此：
-  - 同一件作品被兩個對話同時修改時，只有拿到最新回應的那一方能繼續。
-  - 某次修改在伺服器已完成、回應卻沒送到用戶端（例如網路中斷）時，那件作品就接不下去了，之後每次送出都會是 `REVISION_CONFLICT`。這時請買家重新建立一件作品再作曲；不會多扣渲染額度，但先前的編修要重做。
+- **請保留作品編號。** 同一件作品由兩個對話同時修改，後送的舊版會收到 `REVISION_CONFLICT`。若回應遺失或發生衝突，先用 `validate_project` 搭配 `workId` 與 `readScore:true` 讀回最新版本，確認內容後再改。尚未補存的舊作仍需買家提供最後一份完整樂譜。
 - `docs/mcp/evidence/source-manifest.json` 是舊的來源清單，這次沒有更新，不能拿來核對目前的檔案。
 
 ### 本機重驗
@@ -686,6 +706,15 @@ Aurora 自己出問題而原因不明時，用第一種（回復版本），因�
 ```powershell
 npm run test:guzheng
 ```
+
+買家寫譜可另用下列兩個指令重跑。先確認十個檔案都符合，再執行本機 HTTP 測試，輸出目錄請選專案外的專用資料夾。
+
+```powershell
+node tools/guzheng/check-samples.mjs '<取樣資料夾>'
+node tools/guzheng/buyer-notes/run.mjs '<取樣資料夾>' '<輸出資料夾>'
+```
+
+腳本只連到本機，使用買家 Worker、金鑰檢查、作品與渲染程式。測試身分預先寫入記憶體，Durable Object 儲存與命名空間、取樣桶和限流器使用替身。輸出原曲及兩個對照 WAV、樂譜、拒絕紀錄與波形量測。這些結果無法證明正式站的容量與真人聽感。
 
 不需要任何外部東西就會跑設定、模組、付款、金鑰、隔離、退款與轉送的檢查。其中需要取樣、打包檔或 Miniflare 的測試會顯示為 skipped。要連同 workerd 與真實取樣一起跑：
 

@@ -223,6 +223,128 @@ test('only a paid order\'s active key is admitted', () => withMail(async sent =>
   assert.equal((await rpc(env, null, 'tools/list', {}, { route: '/mcp/k/' + key })).status, 200);
 }));
 
+test('buyer notes use the dedicated wire schema and keep the exact stored score across read, edit and rejection', () => withMail(async sent => {
+  const env = makeEnv(), key = await buy(env, sent, 'score-test'), other = await buy(env, sent, 'other-test');
+  const tools = (await rpc(env, key, 'tools/list')).body.result.tools;
+  assert.doesNotMatch(JSON.stringify(tools), /get_parameter_help|see render_audio/i);
+  const { writing, buyerLimits } = (await call(env, key, 'get_capabilities')).data;
+  assert.deepEqual(buyerLimits, { dailyRenders: 10, dailyRequests: 500, retentionSeconds: 3600 });
+  assert.equal(Object.keys(writing.noteSchema.properties.techniques.properties).length, 13);
+  const { workId } = (await call(env, key, writing.create.tool, writing.create.arguments)).data;
+  const args = { ...writing.write.arguments, workId };
+  const written = (await call(env, key, writing.write.tool, args)).data;
+  const read = who => call(env, who, writing.read.tool, { ...writing.read.arguments, workId });
+  assert.deepEqual((await read(key)).data, written);
+  assert.equal((await read(other)).data.code, 'GUZHENG_WORK_UNAVAILABLE');
+  assert.equal((await call(env, other, 'compose_music', args)).data.code, 'GUZHENG_WORK_UNAVAILABLE');
+  assert.equal((await call(env, key, 'compose_music', args)).data.code, 'REVISION_CONFLICT');
+  const edit = techniques => call(env, key, 'compose_music', { workId, expectedRevision: 1, notes: [{ id: 'n1', techniques }] });
+  assert.match((await edit({ tremolo: { rateHz: 25 } })).data.message, /n1.*rateHz.*24/);
+  assert.match((await edit({ vibrato: { offsetBeats: 0, depthCents: 25, rateHz: 5 } })).data.message, /n1.*unplayable-pitch/);
+  assert.deepEqual((await read(key)).data, written);
+  const changed = (await edit({ tremolo: null, pluck: 'soft' })).data;
+  assert.equal(changed.project.revision, 2);
+  assert.deepEqual(changed.project.tracks[0].events[0].guzheng, {
+    string: { value: 11, source: 'user', protected: true }, pluck: { value: 'soft', source: 'user', protected: true },
+  });
+  assert.equal(await rendersToday(env), 0);
+}));
+
+test('same-string guidance is executable, and a rejected batch names the actual pair without a put', () => withMail(async sent => {
+  const env = makeEnv(), key = await buy(env, sent, 'damp-example');
+  const { writing } = (await call(env, key, 'get_capabilities')).data;
+  const description = (await rpc(env, key, 'tools/list')).body.result.tools.find(t => t.name === 'compose_music').description;
+  const notes = [
+    { id: 'first', note: 62, beat: 0, dur: 0.6, vel: 0.7, techniques: { string: 11, damp: { offsetBeats: 0.5, hand: 'left' } } },
+    { id: 'next', note: 62, beat: 2, dur: 1, vel: 0.7, techniques: { string: 11, bend: { points: [{ offsetBeats: 0.5, cents: 100 }] } } },
+  ];
+  for (const text of [writing.sameString, description]) {
+    for (const term of ['4.5 s', '0.24 s', '0.065 s', 'bend', 'vibrato', 'non-open', 'techniques.damp', 'offsetBeats', 'left']) {
+      assert.ok(text.includes(term), term);
+    }
+  }
+  assert.deepEqual(writing.sameStringExample, notes);
+  assert.ok(description.includes(JSON.stringify(notes)));
+  const { workId } = (await call(env, key, 'create_project', { axes: { rhythm: { bpm: 60 } } })).data;
+  const store = [...env.WORKS.instances.values()][0].state.storage;
+  let puts = 0;
+  const put = store.put.bind(store);
+  store.put = (...args) => { puts++; return put(...args); };
+  const write = batch => call(env, key, 'compose_music', { workId, expectedRevision: 0, notes: batch });
+  const undamped = structuredClone(notes[0]);
+  delete undamped.techniques.damp;
+  const middle = { id: 'other', beat: 1, dur: 0.4, note: 66, vel: 0.6, techniques: { string: 9 } };
+  const refused = await write([notes[1], middle, undamped]);
+  assert.equal(refused.data.code, 'GUZHENG_UNPLAYABLE');
+  assert.match(refused.data.message, /^next\.string: string-busy on string 11 with earlier first\..*techniques\.damp.*0\.24 s.*change string/);
+  assert.doesNotMatch(refused.data.message, /other|function|\[object Object\]/);
+  // String 11 rings from a bend. The sweep starts on 13 but hits 11.
+  const sweep = { id: 'sweep', beat: 2, dur: 1, note: 57, vel: 0.7,
+    techniques: { string: 13, glissando: { direction: 'ascending', toString: 10 } } };
+  const swept = await write([{ ...notes[1], id: 'pressed', beat: 0 }, sweep]);
+  assert.match(swept.data.message, /^sweep\.string: string-busy on string 11 with earlier pressed\./);
+  // At 60 BPM a 0.5 beat damp plus 0.24 s clearance and 0.065 s
+  // prepress puts the earliest pluck at 0.805, not 0.740.
+  const early = await write([notes[0], { ...notes[1], note: 64, beat: 0.804 }]);
+  assert.match(early.data.message, /string-busy on string 11 with earlier first/);
+  assert.equal(puts, 0);
+  const accepted = await write(writing.sameStringExample);
+  assert.equal(accepted.data.project.revision, 1);
+  assert.equal(puts, 1);
+  assert.deepEqual((await call(env, key, 'validate_project', accepted.data)).data.conflicts, []);
+}));
+
+test('legacy restore retains inferred evidence and readScore checks the snapshot digest', () => withMail(async sent => {
+  const env = makeEnv(), key = await buy(env, sent, 'restore-evidence');
+  const created = (await call(env, key, 'create_project')).data;
+  const work = (await call(env, key, 'compose_music', { ...created, scene: '竹林' })).data;
+  const store = [...env.WORKS.instances.values()][0].state.storage;
+  const id = 'guzheng-work:' + created.workId;
+  const record = await store.get(id);
+  assert.ok(record.fields.length > 0);
+  delete record.project;
+  await store.put(id, record);
+  const restored = await call(env, key, 'compose_music', { ...work, expectedRevision: 1, restoreScore: true });
+  assert.deepEqual(restored.data, work);
+  const saved = await store.get(id);
+  assert.deepEqual(saved.fields, record.fields);
+  saved.project.title += '!';
+  await store.put(id, saved);
+  const refused = await call(env, key, 'validate_project', { workId: work.workId, readScore: true });
+  assert.equal(refused.data.code, 'GUZHENG_WORK_UNAVAILABLE');
+  assert.ok(!refused.data.project);
+}));
+
+test('render job receives staggered arpeggio attacks and validation reports actual conflicts', () => withMail(async sent => {
+  const env = makeEnv(), key = await buy(env, sent, 'arpeggio-timing');
+  const { workId } = (await call(env, key, 'create_project')).data;
+  const notes = [62, 64, 66].map((note, order) => ({
+    id: 'chord' + order, beat: 0, dur: 1, note, vel: 0.6,
+    techniques: { string: 11 - order, arpeggio: { group: 'chord', order } },
+  }));
+  const work = (await call(env, key, 'compose_music', { workId, expectedRevision: 0, notes })).data;
+  let beats;
+  env.JOBS = { idFromName: env.JOBS.idFromName, get: () => ({ fetch: async (_, init) => {
+    beats = JSON.parse(init.body).project.tracks[0].events.map(event => event.beat);
+    return Response.json({ status: 'artifact-ready' });
+  } }) };
+  await call(env, key, 'render_audio', work);
+  assert.deepEqual(beats, [0, 0.15, 0.3]);
+  assert.deepEqual(work.project.tracks[0].events.map(e => e.beat), [0, 0, 0]);
+
+  // Simulate a pre-existing unplayable score in this test's in-memory store.
+  const store = [...env.WORKS.instances.values()][0].state.storage;
+  const id = 'guzheng-work:' + workId, saved = await store.get(id);
+  saved.project.tracks[0].events[0].note = 38;
+  const canonical = JSON.stringify(saved.project, (_, v) => v && typeof v === 'object' && !Array.isArray(v)
+    ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v);
+  saved.digest = createHash('sha256').update(canonical).digest('hex');
+  await store.put(id, saved);
+  const checked = await call(env, key, 'validate_project', { workId, project: saved.project });
+  assert.equal(checked.data.conflicts[0].code, 'unplayable-pitch');
+  assert.equal(checked.data.conflicts[0].eventId, 'chord0');
+}));
+
 test('works follow the order: stale resends are refused, another key sees nothing, refund locks everything', () => withMail(async sent => {
   const env = makeEnv(), keyA = await buy(env, sent, 'order-A'), keyB = await buy(env, sent, 'order-B');
   const created = await call(env, keyA, 'create_project', { title: 'A' });
@@ -291,10 +413,12 @@ test('a render too long for one isolate is refused before any quota is spent', (
   const medium = await piece(env, key, 50), long = await piece(env, key, 100);
   for (const [work, options] of [[medium, { sampleRate: 48000, bitDepth: 16 }], [medium, { sampleRate: 44100 }], [long, { sampleRate: 24000 }], [long, {}]]) {
     const refused = await call(env, key, 'render_audio', { ...work, options });
+    assert.deepEqual(await call(env, key, 'validate_project', { ...work, options }), refused);
     assert.equal(refused.status, 'error'); assert.equal(refused.data.code, 'RESOURCE_LIMIT', JSON.stringify(options));
     assert.match(refused.data.message, /60 s at 48000 Hz/); assert.match(refused.data.message, /Lower sampleRate or shorten the piece/);
   }
   assert.equal(await rendersToday(env), 0); assert.equal((await siteCounter(env))?.jobs ?? 0, 0);
+  assert.equal((await call(env, key, 'validate_project', { ...long, options: { sampleRate: 16000 } })).status, 'validated');
   const tight = makeEnv({ GUZHENG_MAX_RENDER_FRAMES: '48000' }), tightKey = await buy(tight, sent, 'order-tight');
   const refused = await call(tight, tightKey, 'render_audio', { ...await piece(tight, tightKey, 50), options: { sampleRate: 16000, bitDepth: 16 } });
   assert.equal(refused.data.code, 'RESOURCE_LIMIT'); assert.equal(await rendersToday(tight), 0);

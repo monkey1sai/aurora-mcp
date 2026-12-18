@@ -3,7 +3,7 @@
 import { createGuzhengWorkService } from '../guzheng-performance/index.mjs';
 import { buyerCallerId, revalidateGuzheng } from '../guzheng/private-host.mjs';
 
-const OPERATIONS = Object.freeze(['create', 'compose', 'arrange', 'resize', 'current']);
+const OPERATIONS = Object.freeze(['create', 'compose', 'arrange', 'resize', 'current', 'readScore', 'restoreScore', 'writeNotes']);
 const CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
 const HASH = /^[a-f0-9]{64}$/;
 const reply = (body, status) => Response.json(body, { status, headers: { 'cache-control': 'no-store' } });

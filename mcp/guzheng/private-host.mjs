@@ -2,6 +2,8 @@
 // The host builds every internal request itself: no client header, path or
 // body field can choose a caller, a job object or a storage scope.
 import { renderPlan } from '../../src/creation/render.js';
+import { buyerPlayback, buyerConflicts } from '../../src/creation/guzheng/performance/buyer-score.js';
+import { BUYER_DAILY_JOBS, BUYER_DAILY_REQUESTS } from '../licensing/key-store.mjs';
 import { extractKey, hashKey } from '../licensing/keys.mjs';
 import { configured } from '../licensing/config.mjs';
 import { guzhengDenied, sha256, usesGuzheng } from './samples.mjs';
@@ -148,13 +150,20 @@ function requestAdapters(env, scope, ownerHash) {
   const limits = renderLimits(env);
   const lengths = Object.entries(limits.maxSeconds).map(([rate, seconds]) => `${seconds} s at ${rate} Hz`).join(', ');
   const full = coded.bind(null, 'DAILY_RENDER_BUDGET', 'DAILY_RENDER_BUDGET: daily render quota reached; retry tomorrow UTC');
+  function checkedPlan(project, options) {
+    const plan = cloudPlan(project, options);
+    if (plan.frames > limits.frames) throw coded('RESOURCE_LIMIT', `RESOURCE_LIMIT: ${plan.seconds.toFixed(1)} s at ${plan.sampleRate} Hz is too long to render here. Longest render including tail: ${lengths}. Lower sampleRate or shorten the piece`);
+    return plan;
+  }
   return {
+    buyerLimits: { dailyRenders: BUYER_DAILY_JOBS, dailyRequests: BUYER_DAILY_REQUESTS, retentionSeconds: 3600 },
+    validateGuzheng: (project, options) => ({ plan: checkedPlan(project, options), conflicts: buyerConflicts(project) }),
     renderMode: `guzheng-cloud: rendered on the server; download the WAV with the same key. Longest render including tail: ${lengths}`,
     renderLimits: limits,
     async renderGuzheng(project, options = {}) {
-      const plan = cloudPlan(project, options);
       // Refused before any quota is spent.
-      if (plan.frames > limits.frames) throw coded('RESOURCE_LIMIT', `RESOURCE_LIMIT: ${plan.seconds.toFixed(1)} s at ${plan.sampleRate} Hz is too long to render here. Longest render including tail: ${lengths}. Lower sampleRate or shorten the piece`);
+      const plan = checkedPlan(project, options);
+      project = buyerPlayback(project);
       if (!usesGuzheng(project)) throw guzhengDenied();
       if (!await revalidateGuzheng(env, ownerHash).catch(() => false)) throw guzhengDenied();
       // The shared daily budget is looked at first, so a full site does not cost this key one of its renders.

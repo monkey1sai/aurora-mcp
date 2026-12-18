@@ -1,6 +1,6 @@
 import { GUZHENG_21_TUNING as tuning, GUZHENG_FINGERS, sameGuzhengValue } from '../contract/score.js';
 import { readIntent } from './intent.js';
-import { needsPress, physicalConflict, physicalEvent, pitchFits, RING_SECONDS } from './physical.js';
+import { needsPress, physicalConflict, physicalEvent, pitchFits, PREPRESS_SECONDS, RING_SECONDS } from './physical.js';
 
 const remedies = {
   'unplayable-pitch': ['choose-string', 'adjust-pitch'],
@@ -61,7 +61,7 @@ function* candidates(event, original, requested, canChange, fixedPlayback, spb, 
   if (!pitchFound) reject(['unplayable-pitch', fixed.harmonic ? 'harmonic' : 'string', fixed.string]);
 }
 
-function solvePassage(trackIndex, events, spb, intent, verify, relevant) {
+function solvePassage(trackIndex, events, spb, intent, verify, relevant, detailed) {
   const conflicts = [];
   let strokes = 0;
   const notes = events.map(event => {
@@ -112,14 +112,14 @@ function solvePassage(trackIndex, events, spb, intent, verify, relevant) {
     };
     const choice = frame.iterator.next();
     if (choice.done || ++attempts > MAX_ATTEMPTS) {
-      if (!failure || index > failure.index) failure = { index, reason: frame.collision ?? frame.cause };
+      if (!failure || index > failure.index) failure = { index, reason: frame.collision ?? frame.cause, previousId: frame.previousId };
       if (attempts > MAX_ATTEMPTS) break;
       stack.pop();
       index--;
       continue;
     }
     const candidate = choice.value;
-    const from = event.beat * spb - 0.065;
+    const from = event.beat * spb - PREPRESS_SECONDS;
     const dampers = candidate.physics.damp ? [candidate.physics.damp] : [];
     let previous = index - 1;
     for (; previous >= 0 && prefixEnd[previous] >= from; previous--) {
@@ -127,19 +127,26 @@ function solvePassage(trackIndex, events, spb, intent, verify, relevant) {
       if (damper) dampers.push(damper);
     }
     for (let i = index - 1; i > previous; i--) {
-      cause = physicalConflict(selected[i].physics, candidate.physics, dampers);
-      if (cause) break;
+      cause = physicalConflict(selected[i].physics, candidate.physics, dampers, detailed);
+      if (cause) {
+        // Retain the exact failed pair through backtracking, not the last
+        // candidate examined or the nearest note in submission order.
+        if (!frame.collision) {
+          frame.collision = [cause[0], cause[1], cause[2] ?? candidate.fields.string];
+          if (detailed && cause[0] === 'string-busy') frame.previousId = events[i].id;
+        }
+        break;
+      }
     }
-    if (cause) {
-      frame.collision ??= [...cause, candidate.fields.string];
-      continue;
-    }
+    if (cause) continue;
     selected[index] = candidate;
     prefixEnd[index] = Math.max(prefixEnd[index - 1] ?? 0, (event.beat + event.dur) * spb + RING_SECONDS);
     index++;
   }
   if (index !== notes.length) {
-    return { edits: [], conflicts: [diagnostic(trackIndex, events[failure.index], failure.reason)] };
+    const conflict = diagnostic(trackIndex, events[failure.index], failure.reason);
+    if (failure.previousId) conflict.previousId = failure.previousId;
+    return { edits: [], conflicts: [conflict] };
   }
   const edits = notes.flatMap(({ event, current, requested }, i) => {
     if (!relevant(event)) return [];
@@ -151,7 +158,7 @@ function solvePassage(trackIndex, events, spb, intent, verify, relevant) {
   return { edits, conflicts: [] };
 }
 
-function solveTrack({ trackIndex, events }, spb, intent, verify) {
+function solveTrack({ trackIndex, events }, spb, intent, verify, detailed) {
   const relevant = event => event.selected && (intent?.kind !== 'tremolo-pluck' || event.fields.tremolo);
   const results = [];
   let start = 0, endOfTail = -Infinity;
@@ -159,9 +166,9 @@ function solveTrack({ trackIndex, events }, spb, intent, verify) {
   // passage. Nearby unselected notes still constrain both edges of the scope.
   for (let i = 0; i <= events.length; i++) {
     const event = events[i];
-    if (!event || event.beat * spb - 0.065 > endOfTail) {
+    if (!event || event.beat * spb - PREPRESS_SECONDS > endOfTail) {
       const passage = events.slice(start, i);
-      if (passage.some(relevant)) results.push(solvePassage(trackIndex, passage, spb, intent, verify, relevant));
+      if (passage.some(relevant)) results.push(solvePassage(trackIndex, passage, spb, intent, verify, relevant, detailed));
       start = i;
       endOfTail = -Infinity;
     }
@@ -171,9 +178,9 @@ function solveTrack({ trackIndex, events }, spb, intent, verify) {
 }
 
 /** Internal host boundary. verify must be scoped to this one immutable input project. */
-export function solveGuzheng(plan, intent, verify) {
+export function solveGuzheng(plan, intent, verify, { detailed = false } = {}) {
   const request = readIntent(intent, plan.scope);
-  const tracks = plan.tracks.map(track => solveTrack(track, 60 / plan.bpm, request, verify));
+  const tracks = plan.tracks.map(track => solveTrack(track, 60 / plan.bpm, request, verify, detailed));
   const conflicts = tracks.flatMap(result => result.conflicts);
   return { edits: conflicts.length ? [] : tracks.flatMap(result => result.edits), conflicts };
 }
