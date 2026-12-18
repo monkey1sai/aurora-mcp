@@ -468,6 +468,29 @@ test('with the limit raised to the ceiling, about 100 seconds at 48 kHz 24-bit r
   }
 });
 
+// The bundle's own default is the cautious limit: a setting it cannot use never widens it to the ceiling.
+test('an unusable limit setting leaves the deployed Worker at 60 s of 48 kHz', { skip, timeout: 300000 }, async t => {
+  for (const [label, value] of [['empty', ''], ['words', 'abc'], ['fraction', '5399999.5'], ['negative', '-5400000'], ['beyond', '5400001']]) {
+    const worker = await startWorker({ PORTALY_WEBHOOK_SECRET: SECRET, RESEND_API_KEY: 'synthetic-mail-key', ADMIN_TOKEN: ADMIN, OWNER_EMAIL: 'owner@example.test',
+      GUZHENG_MAX_RENDER_FRAMES: value });
+    try {
+      const { mails } = worker, { hook, order, call } = client(worker);
+      assert.equal((await hook('paid', order('order-' + label, label + '@example.test'))).status, 200);
+      const key = keyIn(mails.at(-1));
+      const limits = (await call(key, 'get_capabilities')).data.renderLimits;
+      assert.deepEqual(limits, { frames: 2880000, outputBytes: 32000000, maxSeconds: { 16000: 180, 24000: 120, 44100: 65, 48000: 60 } }, label);
+      const created = await call(key, 'create_project', { title: label, axes: { rhythm: { bpm: 40, bars: 16 } } });
+      const { workId } = created.data;
+      let project = (await call(key, 'resize_project', { workId, project: created.data.project, lengthBeats: 50 })).data.project;
+      project = (await call(key, 'compose_music', { workId, project, scene: '長夜' })).data.project;
+      // 75 s of music plus the 2 s tail at 48 kHz: over the default, under the ceiling.
+      const refused = await call(key, 'render_audio', { workId, project, options: { sampleRate: 48000, bitDepth: 24 } });
+      assert.equal(refused.status, 'error', label); assert.equal(refused.data.code, 'RESOURCE_LIMIT', label);
+      assert.match(refused.data.message, /60 s at 48000 Hz/, label);
+    } finally { await worker.mf.dispose(); }
+  }
+});
+
 test('payment notices answer 503 until the Worker is configured', { skip, timeout: 120000 }, async t => {
   const worker = await startWorker({});
   t.after(() => worker.mf.dispose());

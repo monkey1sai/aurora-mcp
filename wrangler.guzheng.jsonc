@@ -39,7 +39,8 @@
     "PRODUCT_TAG": "古箏 MCP",
     "MCP_INSTALL_NAME": "guzheng",
     // Largest render in frames (music plus tail). 2,880,000 is 60 s at 48 kHz, 120 s at 24 kHz. Raise it only
-    // after the concurrent long-render check in the handbook passes on Cloudflare; code never goes above 5,400,000.
+    // after the concurrent long-render check in the handbook passes on Cloudflare. Whole numbers from 1 to
+    // 5,400,000 are accepted; anything else (or leaving it out) gives 2,880,000.
     // KEY_MAIL_RENDER_NOTE states the same lengths: change both together.
     "GUZHENG_MAX_RENDER_FRAMES": "2880000",
     "KEY_MAIL_RENDER_NOTE": "渲染在伺服器完成。單次渲染長度（含尾音）上限：48000 Hz 約 60 秒、24000 Hz 約 120 秒。下載音檔：請帶同一個 Authorization 標頭向回傳的 downloadUrl 下載；工具無法設定標頭時，才用瀏覽器開啟 downloadUrl 加上「/k/你的金鑰」，這個網址含有金鑰，會留在瀏覽紀錄，請勿分享。音檔保留一小時。"

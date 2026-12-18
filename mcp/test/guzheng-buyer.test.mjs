@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import worker, { AdmissionBudget, GuzhengWorks, KeyStore, RenderJob } from '../guzheng-commerce/buyer-worker.mjs';
 import { buildKeyEmail, licensingProfile } from '../licensing/mailer.mjs';
-import { CLOUD_FRAMES, frameLimit, renderLimits } from '../guzheng/private-host.mjs';
+import { CLOUD_FRAMES, DEFAULT_FRAMES, frameLimit, renderLimits } from '../guzheng/private-host.mjs';
 import { hashKey } from '../licensing/keys.mjs';
 import { Storage } from './fake-storage.mjs';
 
@@ -261,11 +261,22 @@ test('works follow the order: stale resends are refused, another key sees nothin
 }));
 
 test('a render too long for one isolate is refused before any quota is spent', () => withMail(async sent => {
-  assert.equal(CLOUD_FRAMES, 5400000); assert.equal(frameLimit({}), CLOUD_FRAMES);
-  // The setting can only lower the limit; anything else falls back to the built-in one.
-  for (const [value, limit] of [['2880000', 2880000], ['16000', 16000], ['15999', CLOUD_FRAMES], ['5400001', CLOUD_FRAMES], ['abc', CLOUD_FRAMES], ['', CLOUD_FRAMES], ['1e6', 1000000], ['1.5', CLOUD_FRAMES]]) {
-    assert.equal(frameLimit({ GUZHENG_MAX_RENDER_FRAMES: value }), limit, value);
+  assert.equal(CLOUD_FRAMES, 5400000); assert.equal(DEFAULT_FRAMES, 2880000);
+  assert.equal(Number(config.vars.GUZHENG_MAX_RENDER_FRAMES), DEFAULT_FRAMES);
+  // Not set at all.
+  for (const env of [undefined, null, {}, { GUZHENG_MAX_RENDER_FRAMES: undefined }, { GUZHENG_MAX_RENDER_FRAMES: null }]) assert.equal(frameLimit(env), DEFAULT_FRAMES);
+  // Anything that is not a whole number of frames from 1 to the ceiling gives the cautious default, never the ceiling.
+  for (const value of ['', ' ', 'abc', '2880000 frames', '-1', '-2880000', '0', '1.5', '2880000.0', '4320000.5', '1e6', '0x500000', '05400000', '+4320000',
+    '5400001', '54000000', '99999999999999999999', 'Infinity', 'NaN', 'true', -1, 0, 1.5, 5400001, Infinity, NaN, true, [4320000], { frames: 4320000 }]) {
+    assert.equal(frameLimit({ GUZHENG_MAX_RENDER_FRAMES: value }), DEFAULT_FRAMES, JSON.stringify(value) ?? String(value));
   }
+  // A valid setting may raise the limit up to the ceiling or lower it.
+  for (const [value, limit] of [['2880000', 2880000], ['2880001', 2880001], ['4320000', 4320000], ['5400000', CLOUD_FRAMES], [5400000, CLOUD_FRAMES], [' 4320000 ', 4320000],
+    ['1920000', 1920000], ['16000', 16000], ['1', 1], [1920000, 1920000]]) {
+    assert.equal(frameLimit({ GUZHENG_MAX_RENDER_FRAMES: value }), limit, String(value));
+  }
+  assert.deepEqual(renderLimits({}), renderLimits(config.vars));
+  assert.deepEqual(renderLimits({ GUZHENG_MAX_RENDER_FRAMES: '5400000' }).maxSeconds, { 16000: 180, 24000: 180, 44100: 122, 48000: 112 });
   const piece = async (env, key, lengthBeats) => {
     const created = await call(env, key, 'create_project', { axes: { rhythm: { bpm: 40, bars: 16 } } });
     const resized = await call(env, key, 'resize_project', { workId: created.data.workId, project: created.data.project, lengthBeats });
@@ -287,6 +298,19 @@ test('a render too long for one isolate is refused before any quota is spent', (
   const tight = makeEnv({ GUZHENG_MAX_RENDER_FRAMES: '48000' }), tightKey = await buy(tight, sent, 'order-tight');
   const refused = await call(tight, tightKey, 'render_audio', { ...await piece(tight, tightKey, 50), options: { sampleRate: 16000, bitDepth: 16 } });
   assert.equal(refused.data.code, 'RESOURCE_LIMIT'); assert.equal(await rendersToday(tight), 0);
+  // A Worker deployed without the setting, or with an unusable one, serves the cautious limit: 77 s at 48 kHz is refused.
+  for (const [label, value] of [['unset', undefined], ['empty', ''], ['words', 'abc'], ['negative', '-5400000'], ['fraction', '5399999.5'], ['beyond', '5400001']]) {
+    const loose = makeEnv({ GUZHENG_MAX_RENDER_FRAMES: value }), looseKey = await buy(loose, sent, 'order-' + label);
+    assert.equal((await call(loose, looseKey, 'get_capabilities')).data.renderLimits.frames, DEFAULT_FRAMES, label);
+    const answer = await call(loose, looseKey, 'render_audio', { ...await piece(loose, looseKey, 50), options: { sampleRate: 48000, bitDepth: 16 } });
+    assert.equal(answer.data.code, 'RESOURCE_LIMIT', label); assert.match(answer.data.message, /60 s at 48000 Hz/, label);
+    assert.equal(await rendersToday(loose), 0, label);
+  }
+  // Raised within the ceiling, the same 77 s piece gets past the length check (and is refused later for another reason, or rendered).
+  const raised = makeEnv({ GUZHENG_MAX_RENDER_FRAMES: '5400000' }), raisedKey = await buy(raised, sent, 'order-raised');
+  assert.deepEqual((await call(raised, raisedKey, 'get_capabilities')).data.renderLimits, { frames: 5400000, outputBytes: 32000000, maxSeconds: { 16000: 180, 24000: 180, 44100: 122, 48000: 112 } });
+  const allowed = await call(raised, raisedKey, 'render_audio', { ...await piece(raised, raisedKey, 50), options: { sampleRate: 48000, bitDepth: 16 } });
+  assert.notEqual(allowed.data?.code, 'RESOURCE_LIMIT');
 }));
 
 test('a full site budget does not cost the key a render, and a key at its limit does not use the site budget', () => withMail(async sent => {

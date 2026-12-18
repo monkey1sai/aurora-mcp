@@ -9,11 +9,16 @@ import { guzhengDenied, sha256, usesGuzheng } from './samples.mjs';
 // Body aggregation plus SHA-256 must fit the Worker memory budget.
 export const CLOUD_BYTES = 32000000;
 // Rendering holds about 16 bytes of float audio per frame plus the finished WAV in one 128 MB isolate,
-// which other render jobs may share. 5,400,000 frames (112 s at 48 kHz) is the largest size exercised
-// locally and is the ceiling in code; GUZHENG_MAX_RENDER_FRAMES can only lower it, and the deployed
-// config does until a larger size has been measured on Cloudflare.
-export const CLOUD_FRAMES = 5400000;
-export const frameLimit = env => { const wanted = Number(env?.GUZHENG_MAX_RENDER_FRAMES); return Number.isInteger(wanted) && wanted >= 16000 && wanted <= CLOUD_FRAMES ? wanted : CLOUD_FRAMES; };
+// which other render jobs may share. DEFAULT_FRAMES (60 s at 48 kHz) keeps one render near half of that
+// and is what applies unless GUZHENG_MAX_RENDER_FRAMES is a whole number of frames from 1 to CLOUD_FRAMES.
+// CLOUD_FRAMES (112 s at 48 kHz) is the largest size exercised locally and can never be exceeded.
+// A missing or unusable setting therefore gives the cautious limit, never the ceiling.
+export const CLOUD_FRAMES = 5400000, DEFAULT_FRAMES = 2880000;
+export const frameLimit = env => {
+  const raw = env?.GUZHENG_MAX_RENDER_FRAMES;
+  const wanted = typeof raw === 'number' ? raw : typeof raw === 'string' && /^[1-9]\d*$/.test(raw.trim()) ? Number(raw.trim()) : NaN;
+  return Number.isInteger(wanted) && wanted >= 1 && wanted <= CLOUD_FRAMES ? wanted : DEFAULT_FRAMES;
+};
 const RATES = [16000, 24000, 44100, 48000];
 // Longest render (music plus tail) each sample rate allows under the frame limit, in whole seconds.
 export const renderLimits = env => {
