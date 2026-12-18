@@ -360,8 +360,15 @@ test('guzheng buyer Worker in local workerd', { skip, timeout: 900000 }, async t
   });
 
   await t.test('one address is limited to 60 requests a minute', async () => {
-    const statuses = [];
-    for (let request = 0; request < 62; request++) statuses.push((await send('/mcp', { method: 'POST', headers: { 'cf-connecting-ip': '203.0.113.9' }, body: '{}' })).status);
+    const burst = async address => {
+      const statuses = [];
+      for (let request = 0; request < 62; request++) statuses.push((await send('/mcp', { method: 'POST', headers: { 'cf-connecting-ip': address }, body: '{}' })).status);
+      return statuses;
+    };
+    // The limiter counts in one-minute windows aligned to the clock. A burst that straddles a window
+    // edge starts a new count part-way, so it is repeated once from another address.
+    let statuses = await burst('203.0.113.9');
+    if (statuses.slice(60).some(status => status !== 429)) statuses = await burst('203.0.113.10');
     assert.ok(statuses.slice(0, 60).every(status => status === 401));
     assert.deepEqual(statuses.slice(60), [429, 429]);
   });
