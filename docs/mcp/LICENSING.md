@@ -32,6 +32,18 @@
 - 金鑰已建立但寄信未確認，而 Portaly 又重送時，進「待處理」（`DELIVERY_UNCONFIRMED`）；系統會自動重寄，隔天仍顯示 `pending` 才按「重寄」。
 - `X-Portaly-Signature` 是 `JSON.stringify(data)` 的 HMAC-SHA256（hex），見 [Portaly 說明](https://portaly.notion.site/Portaly-Webhook-42514a68630346dca528d5b5bc42df3f)。說明沒有寫 key 的順序，所以也接受 key 排序後的 JSON。若算法仍不符，訂單會被拒絕並出現 `WEBHOOK_SIGNATURE_REJECTED`。排查時用 `npx wrangler@4.133.0 tail aurora-mcp` 觀看，不需啟用 Workers Logs。
 
+### 轉送古箏商品的通知
+
+Portaly 整店只有一個 Webhook，網址指向本 Worker。`GUZHENG_PRODUCT_ID`（`wrangler.mcp.jsonc` 的 `vars`）與 Service Binding `GUZHENG_WEBHOOK`（指向 `guzheng-mcp`）兩者都設定時，簽章正確且 `productId` 等於 `GUZHENG_PRODUCT_ID` 的通知，會連同原始內容與 `X-Portaly-Signature` 原樣轉給古箏 Worker 的 `/hooks/portaly`，本 Worker 不為它發金鑰、不寄信、不留紀錄，並回傳古箏 Worker 的狀態碼。
+
+- 兩把簽章金鑰必須相同：古箏 Worker 會自己再驗一次簽章。
+- 古箏 Worker 沒有回應或回 5xx 時，這裡回 5xx（`FORWARD_FAILED`），Portaly 會重送；不會變成 200。
+- 任一設定缺少（或 `GUZHENG_PRODUCT_ID` 是 `set-before-deploy`）就不轉送，行為與沒有這項功能時相同：古箏商品的通知回 200 `ignored`。
+- 本商品（`PORTALY_PRODUCT_ID`）的通知不受影響；簽章不符、超過大小上限或被限流的請求不會轉送。
+- 部署順序：`guzheng-mcp` 必須先存在，本 Worker 才能帶著這個綁定部署。
+
+古箏商品的上架、部署、驗收與回復見 [guzheng-listing-and-delivery.md](guzheng-listing-and-delivery.md)。
+
 ## 金鑰如何使用
 
 買家有兩種傳遞方式，兩者同時存在時以標頭為準：
