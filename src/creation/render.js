@@ -4,7 +4,11 @@ import { validateProject, LIMITS, bounded, choice, copy, fail } from './project.
 import { guzhengPerformancePlan } from './guzheng/contract/performance.js';
 export function renderPlan(project, options = {}) {
   validateProject(project);
-  for (const k of Object.keys(options)) if (!['sampleRate', 'tailSeconds', 'bitDepth', 'loop', 'fadeSeconds', 'normalize'].includes(k)) fail('INVALID_ARGUMENT', 'Unknown render option ' + k);
+  const guzheng = project.tracks.some(t => t.instrument?.id === 'guzheng-21');
+  for (const k of Object.keys(options)) {
+    if (guzheng && k === 'voicing') choice(options.voicing, ['classic', 'natural'], k);
+    else if (!['sampleRate', 'tailSeconds', 'bitDepth', 'loop', 'fadeSeconds', 'normalize'].includes(k)) fail('INVALID_ARGUMENT', 'Unknown render option ' + k);
+  }
   const sampleRate = options.sampleRate ?? 24000, tailSeconds = options.tailSeconds ?? (options.loop ? 0 : 2), bitDepth = options.bitDepth ?? 24;
   choice(sampleRate, [16000, 24000, 44100, 48000], 'sampleRate'); choice(bitDepth, [16, 24], 'bitDepth');
   bounded(tailSeconds, 0, 8, 'tailSeconds'); bounded(options.fadeSeconds ?? 0.02, 0, 0.2, 'fadeSeconds');
@@ -14,7 +18,8 @@ export function renderPlan(project, options = {}) {
   if (seconds > LIMITS.seconds) fail('RESOURCE_LIMIT', 'Content plus tail exceeds 180s; shorten project or tail');
   const frames = Math.ceil(seconds * sampleRate), bytes = 44 + frames * 2 * bitDepth / 8;
   if (bytes > LIMITS.outputBytes) fail('RESOURCE_LIMIT', 'Output exceeds byte budget');
-  return { sampleRate, tailSeconds, bitDepth, contentSeconds, seconds, frames, bytes, loop: options.loop ?? false, fadeSeconds: options.fadeSeconds ?? 0.02, normalize: options.normalize ?? false };
+  return { sampleRate, tailSeconds, bitDepth, contentSeconds, seconds, frames, bytes, loop: options.loop ?? false, fadeSeconds: options.fadeSeconds ?? 0.02, normalize: options.normalize ?? false,
+    ...(guzheng ? { voicing: options.voicing ?? 'classic' } : {}) };
 }
 export function timedEvents(events, bpm) {
   const spb = 60 / bpm, out = [];
@@ -65,8 +70,10 @@ function renderWithGuzheng(project, plan, renderGuzhengTrack) {
   if (typeof renderGuzhengTrack !== 'function') fail('GUZHENG_RENDER_UNAVAILABLE', 'The guzheng-21 sample renderer is not installed');
   const { tracks, seed, bpm, lengthBeats } = guzhengPerformancePlan(project);
   const legacyTracks = project.tracks.filter(t => !t.instrument);
+  // A solo natural recording can be scaled in place, saving two full channels.
+  const inPlace = plan.voicing === 'natural' && project.tracks.length === 1 && !project.tracks[0].mute;
   const mix = legacyTracks.length ? renderLegacy({ ...project, tracks: legacyTracks }, plan)
-    : { L: new Float32Array(plan.frames), R: new Float32Array(plan.frames), lastActive: 0 };
+    : { L: inPlace ? null : new Float32Array(plan.frames), R: inPlace ? null : new Float32Array(plan.frames), lastActive: 0 };
   for (const trackPlan of tracks) {
     const t = project.tracks[trackPlan.trackIndex];
     if (t.mute) continue;
@@ -79,7 +86,10 @@ function renderWithGuzheng(project, plan, renderGuzhengTrack) {
     const gain = 10 ** ((t.gain + (project.globals['master.volume'] ?? -3)) / 20);
     const gainL = gain * (t.pan > 0 ? Math.cos(t.pan * Math.PI / 2) : 1);
     const gainR = gain * (t.pan < 0 ? Math.cos(-t.pan * Math.PI / 2) : 1);
-    for (let i = 0; i < plan.frames; i++) {
+    if (inPlace) {
+      mix.L = result.L; mix.R = result.R;
+      for (let i = 0; i < plan.frames; i++) { mix.L[i] *= gainL; mix.R[i] *= gainR; }
+    } else for (let i = 0; i < plan.frames; i++) {
       mix.L[i] += result.L[i] * gainL;
       mix.R[i] += result.R[i] * gainR;
     }
@@ -117,7 +127,7 @@ export function renderProject(project, options = {}, { renderGuzhengTrack } = {}
   if (peak < 0.00001) warnings.push('SILENT_OUTPUT: inspect notes, envelopes, source levels and track mute');
   if (gain > 1) warnings.push('LEVEL_RAISED: quiet output raised by ' + (20 * Math.log10(gain)).toFixed(1) + ' dB; set normalize false to keep the original level');
   if (gain < 1) warnings.push('PEAK_ATTENUATED: output gain reduced to -0.3 dBFS ceiling');
-  return { L, R, plan, metrics: { peakDbFS: 20 * Math.log10(Math.max(1e-12, peak * gain)), rmsDbFS: 10 * Math.log10(Math.max(1e-24, energy / L.length * gain ** 2)), renderMs: performance.now() - started, frames: L.length, sampleRate: sr, seconds: plan.seconds, tracks: project.tracks.length, seed: project.seed, engineVersion: project.provenance?.source || 'aurora-synth', ...(modern ? { instrument: 'guzheng-21', instrumentContractVersion: 1 } : {}), warnings } };
+  return { L, R, plan, metrics: { peakDbFS: 20 * Math.log10(Math.max(1e-12, peak * gain)), rmsDbFS: 10 * Math.log10(Math.max(1e-24, energy / L.length * gain ** 2)), renderMs: performance.now() - started, frames: L.length, sampleRate: sr, seconds: plan.seconds, tracks: project.tracks.length, seed: project.seed, engineVersion: project.provenance?.source || 'aurora-synth', ...(modern ? { instrument: 'guzheng-21', instrumentContractVersion: 1, voicing: plan.voicing } : {}), warnings } };
 }
 // Uint8Array/DataView WAV core works in browsers, Node and Workers.
 export function encodePcmWav(L, R, sr, bitDepth = 24) {

@@ -9,6 +9,15 @@ const ROOTS = [
   [74, [['74-v1-rr1', -5]]],
 ];
 
+// Retune replacement recordings to the selected root before pitch gestures.
+const replacements = new Map([
+  ['57-v1-rr1', ['60-v1-rr2', -296]], ['60-v1-rr1', ['60-v1-rr2', 0]],
+  ['67-v1-rr1', ['67-v2-rr1', 0]], ['67-v1-rr2', ['67-v2-rr1', 6]],
+]);
+export function naturalRecording(id) {
+  return replacements.get(id) ?? [id, 0];
+}
+
 export function pluckVelocity(event) {
   const pluck = event.fields.pluck?.value;
   if (pluck === 'none' || event.vel === 0) return 0;

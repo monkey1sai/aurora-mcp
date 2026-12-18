@@ -168,13 +168,14 @@ export function createGuzhengServer(adapters = {}) {
     { id: 'first', note: 62, beat: 0, dur: 0.6, vel: 0.7, techniques: { string: 11, damp: { offsetBeats: 0.5, hand: 'left' } } },
     { id: 'next', note: 62, beat: 2, dur: 1, vel: 0.7, techniques: { string: 11, bend: { points: [{ offsetBeats: 0.5, cents: 100 }] } } },
   ];
+  const voicing = 'options.voicing: classic (default) uses recorded attacks and modeled decay. natural plays recorded tails with a fixed small hall, including background noise and occasional contact sounds. Allow tailSeconds 5–6 for natural.';
   const writing = {
     sameString, sameStringExample,
     create: { tool: 'create_project', arguments: { axes: { rhythm: { bpm: 60, bars: 8 } } } },
     write: { tool: 'compose_music', arguments: { workId: '<workId>', expectedRevision: 0,
       notes: [{ id: 'n1', note: 62, beat: 0, dur: 1, vel: 0.7, techniques: { string: 11, tremolo: { rateHz: 8 } } }] } },
     read: { tool: 'validate_project', arguments: { workId: '<workId>', readScore: true } },
-    validate: 'validate_project and render_audio take {workId,project,options:{sampleRate,bitDepth,tailSeconds}}. Use the latest unchanged project. Fetch get_render_result with {id}, then GET downloadUrl with the same Authorization header.',
+    validate: 'validate_project and render_audio take {workId,project,options:{sampleRate,bitDepth,tailSeconds,voicing}}. Use the latest unchanged project. Fetch get_render_result with {id}, then GET downloadUrl with the same Authorization header.',
     legacy: 'GUZHENG_ORIGINAL_REQUIRED: older works stored only a digest. Call compose_music with workId, restoreScore:true, expectedRevision and the exact original project once. Without it recovery is impossible.',
     edit: 'Use project.revision as expectedRevision. New id requires note (MIDI integer), beat (zero-based), dur (beats), vel. beat + dur must fit project.lengthBeats. Existing id updates only supplied fields. null removes a technique. One atomic revision per batch. Read project.tracks[0].events, type on, guzheng entries {value,source:user,protected:true}.',
     stringsHighToLow: GUZHENG_21_TUNING,
@@ -184,7 +185,7 @@ export function createGuzhengServer(adapters = {}) {
     gestures: 'Glissando ascending goes to a smaller string number, descending to a larger one. Allow >=18 ms per string including endpoints. No tremolo or harmonic with glissando. Arpeggio: use the same beat and group, distinct order from 0. Delay = order × ' + ARPEGGIO_STEP + ' beats. Leave room for dur after delay.',
     noteSchema,
   };
-  register('get_capabilities', 'Inspect writing examples, noteSchema, technique ranges, tuning, buyer quotas and render limits including tail.', obj({}), () => ({
+  register('get_capabilities', 'Inspect writing examples, noteSchema, technique ranges, tuning, buyer quotas and render limits including tail. ' + voicing, obj({}), () => ({
     ...(hasWorkMethod('writeNotes') ? { writing } : {}),
     ...(adapters.buyerLimits ? { buyerLimits: adapters.buyerLimits } : {}),
     version: P.VERSION, axes: P.AXES, limits: P.LIMITS,
@@ -194,7 +195,7 @@ export function createGuzhengServer(adapters = {}) {
     guzheng: {
       instrument: GUZHENG_21,
       works: Object.fromEntries(['create', 'compose', 'arrange', 'resize', 'current'].map(name => [name, hasWorkMethod(name)])),
-      render: canRender(),
+      render: canRender(), voicing,
     },
   }));
   register('create_project', 'Create an empty guzheng-21 work and return its workId and score.', create,
@@ -228,7 +229,7 @@ export function createGuzhengServer(adapters = {}) {
       if (adapters.validateGuzheng) return { ...work, ...adapters.validateGuzheng(work.project, options) };
       return { ...work, plan: renderPlan(work.project, options) };
     });
-  register('render_audio', 'Render stereo WAV. Check get_capabilities.renderLimits including tail and buyerLimits for daily quota and retention. Download with the same key.', read,
+  register('render_audio', 'Render stereo WAV. Check get_capabilities.renderLimits including tail and buyerLimits for daily quota and retention. Download with the same key. ' + voicing, read,
     async ({ options, ...input }, ctx) => {
       const { project } = await readWork(input, ctx);
       renderPlan(project, options);
