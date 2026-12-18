@@ -51,6 +51,7 @@ Aurora Worker（aurora-mcp）
         │  渲染在伺服器完成，取樣從 R2 私有桶讀取
         ▼
 買家用同一把金鑰下載 WAV：GET /jobs/<工作編號>/audio，帶 Authorization 標頭（保留一小時）
+        │  下載後用 get_render_result 回傳的 sha256 核對檔案；下載中途中斷會留下殘缺的 WAV
 
 退款：Portaly 送 refund 通知 → Aurora 轉送 → 古箏 Worker 停用該訂單金鑰（立即失效）
 ```
@@ -159,7 +160,12 @@ npm run guzheng:deploy
 
 （等同 `npx wrangler@4.133.0 deploy --config wrangler.guzheng.jsonc`。）
 
-- 預期：同樣的綁定清單，接著顯示已上傳、已部署，網址 `https://guzheng-mcp.xshiujj.workers.dev`，以及一個 Version ID。把 Version ID 記下來，回復時用得到。
+- 預期：同樣的綁定清單，接著顯示已上傳、已部署，網址 `https://guzheng-mcp.xshiujj.workers.dev`，以及一個 Version ID。
+- 部署完成後，用下面的指令確認目前生效的是哪個版本，把它記下來，回復時用得到：
+  ```powershell
+  npx wrangler@4.133.0 deployments status --config wrangler.guzheng.jsonc
+  ```
+  輸出裡 `Version(s):` 那一行，`(100%)` 後面的那串就是目前生效的 Version ID。以後每次重新部署古箏 Worker 之前（例如調整渲染上限），先跑同一個指令記下當時生效的版本。
 - 錯誤提到 `limits` 或方案：帳號不是 Workers Paid，回到 2.0。
 - 錯誤提到找不到 R2 桶：2.1 沒完成。
 - 網址的子網域不是 `xshiujj`：登入到別的帳號了，先不要繼續，回到 2.0 第 3 點。
@@ -196,10 +202,14 @@ git diff --stat origin/main..HEAD -- mcp src wrangler.mcp.jsonc
 #### 部署前：記下現在的版本
 
 ```powershell
-npx wrangler@4.133.0 versions list --config wrangler.mcp.jsonc
+npx wrangler@4.133.0 deployments status --config wrangler.mcp.jsonc
 ```
 
-把清單最上面（目前正在服務）的 Version ID 記下來。回復指令是：
+這個指令直接顯示目前正在服務的部署。輸出裡 `Version(s):` 那一行，`(100%)` 後面的那串就是目前生效的 Version ID，把它記下來。不要用 `versions list` 的排列順序去猜哪一個是現行版本：上傳過但沒有部署的版本也會出現在那份清單裡。
+
+如果 `Version(s):` 底下列出不只一個版本（各自帶百分比），表示 Aurora 正在分流部署，先停下來弄清楚原因，不要繼續。
+
+回復指令是：
 
 ```powershell
 npx wrangler@4.133.0 rollback <剛才記下的 Version ID> --config wrangler.mcp.jsonc -m "<原因>"
@@ -416,6 +426,7 @@ curl.exe -s -i https://guzheng-mcp.xshiujj.workers.dev/admin/api/list
 9. 下載 WAV，應能播放並聽到古箏：
    - 建議：`curl.exe -H "Authorization: Bearer <金鑰>" -o guzheng.wav <downloadUrl>`
    - 工具不能設標頭時才用：瀏覽器開 `<downloadUrl>/k/<金鑰>`。這個網址含有金鑰，會留在瀏覽紀錄裡，不要分享。
+   - **下載後核對檔案**：請 AI 呼叫 `get_render_result` 取得這個工作的 `sha256` 與 `bytes`，再執行 `Get-FileHash guzheng.wav -Algorithm SHA256`，兩者應相同（大小寫不同無妨），檔案大小也應等於 `bytes`。下載若在中途中斷，留下來的會是一個殘缺的 WAV：可能打得開、也播得出前半段，所以不能只靠「能播放」判斷，要以 `sha256` 為準。不相符就重新下載。
 10. **上限驗收（第一次上線必做）**。目前部署的單次渲染上限是 2,880,000 個取樣點（含尾音：48000 Hz 約 60 秒、24000 Hz 約 120 秒）。對 AI 說：
     > 請作一首大約 55 秒的古箏曲，用 48000 Hz、24-bit 渲染，把 downloadUrl、bytes 和 sha256 給我。
 
@@ -423,21 +434,25 @@ curl.exe -s -i https://guzheng-mcp.xshiujj.workers.dev/admin/api/list
     > 請作一首大約 110 秒的古箏曲，用 24000 Hz、24-bit 渲染，把 downloadUrl、bytes 和 sha256 給我。
 
     兩首都應成功並能下載播放。順便確認上限有效：請 AI 把 110 秒那首改用 48000 Hz 渲染，預期工具回 `RESOURCE_LIMIT`，訊息列出各取樣率的最長秒數，而且**不扣渲染額度**（管理頁該訂單的今日渲染次數不變）。
-11. **並發驗收（第一次上線必做，調高上限後也要重做）**。目的是確認同一個執行個體同時處理多件工作時不會超過 128 MB 記憶體。另開一個視窗看日誌（輸出不要分享）：
+11. **並發驗收（第一次上線必做，調高上限後也要重做）**。目的是在真機上找出同時處理多件工作時的記憶體問題。**這個驗收通過只代表風險降低，不能證明安全**：兩件工作會不會落在同一個執行個體（128 MB 是每個執行個體的上限）由 Cloudflare 決定，你沒辦法指定，所以這次通過有可能只是因為它們剛好被分開。可以多做幾次來提高碰上的機會，但做再多次也不是證明。另開一個視窗看日誌（輸出不要分享）：
     ```powershell
     npx wrangler@4.133.0 tail guzheng-mcp
     ```
     - **同時渲染兩首長曲**：開兩個 AI 對話（或兩個用戶端），都用同一把金鑰，各自先作好一首接近上限的曲子（例如第 10 步那兩首），然後在兩邊幾乎同時送出渲染。預期兩邊都回 `artifact-ready`。
     - **同時下載同一個音檔兩次**：
       ```powershell
-      $k = Read-Host '金鑰'
+      $k = [System.Net.NetworkCredential]::new('', (Read-Host '金鑰' -AsSecureString)).Password
       $u = '<downloadUrl>'
       1..2 | ForEach-Object { Start-Job { param($u, $k, $n) curl.exe -s -H "Authorization: Bearer $k" -o "$env:TEMP\gz-$n.wav" -w "%{http_code} %{size_download}`n" $u } -ArgumentList $u, $k, $_ } | Receive-Job -Wait -AutoRemoveJob
       Get-FileHash "$env:TEMP\gz-1.wav", "$env:TEMP\gz-2.wav" -Algorithm SHA256
       Remove-Item "$env:TEMP\gz-1.wav", "$env:TEMP\gz-2.wav"
+      Remove-Variable k
       ```
-      預期印出兩行 `200 <位元組數>`，位元組數等於渲染結果的 `bytes`；兩個檔案的 SHA-256 都等於渲染結果的 `sha256`（PowerShell 顯示大寫，大小寫不同無妨）。
-    - **判定**：全部成功、日誌裡沒有出現 memory limit 或 exceeded 字樣的錯誤，才算通過。出現以下任一種就是沒過：渲染工具回 `GUZHENG_RENDER_INTERRUPTED`；請求中斷或回 5xx；下載的位元組數不足；日誌出現記憶體超限。沒過就照第 10 節「調整渲染上限」把上限調低再重做。
+      第一行會提示輸入金鑰，貼上時畫面只顯示星號，不會把金鑰印出來。金鑰仍會以明文留在這個 PowerShell 視窗的變數裡直到最後一行清掉，所以**執行這段時不要錄影、截圖或分享畫面**，做完就關掉這個視窗。
+
+      預期印出兩行 `200 <位元組數>`，位元組數等於渲染結果的 `bytes`；兩個檔案的 SHA-256 都等於 `get_render_result` 回傳的 `sha256`（PowerShell 顯示大寫，大小寫不同無妨）。
+    - **判定**：全部成功、日誌裡沒有出現 memory limit 或 exceeded 字樣的錯誤，才算通過。出現以下任一種就是沒過：渲染工具回 `GUZHENG_RENDER_INTERRUPTED`；請求中斷或回 5xx；下載的位元組數不足或 SHA-256 不符；日誌出現記憶體超限。沒過就照第 10 節「調整渲染上限」把上限調低再重做。
+    - **通過之後仍要知道**：依估算，兩件 60 秒 48 kHz 的渲染若落在同一個執行個體，合計會接近 128 MB，仍可能超限（見第 10 節）。上線後若有買家回報 `GUZHENG_RENDER_INTERRUPTED`，就照第 10 節把上限調低。
 12. 驗收完成後：**停用驗收券**（第 4 節）。若不打算保留這筆測試訂單，在 Portaly 對它退款，並確認古箏管理頁該筆變成 `disabled`（順便驗證了退款流程）。退款之後**不要**對這筆訂單按「重寄」（見第 8 節）。
 
 ---
@@ -473,6 +488,10 @@ curl.exe -s -i https://guzheng-mcp.xshiujj.workers.dev/admin/api/list
 1. 金鑰清單找該訂單。
 2. 找得到：先看狀態。**狀態是 `disabled`（已停用或已退款）的訂單不要按「重寄」**，重寄會把它重新啟用並寄出一把可用的新金鑰。狀態是 `active` 才繼續：確認信箱正確（不對就按「改 Email」），再按「重寄」。重寄會換發新金鑰，舊金鑰立即失效；買家的作品仍跟著訂單，不會消失。
 3. 找不到：通知沒進來。先看 Aurora 與古箏兩邊的「待處理」，再用 CSV 補發。
+
+### 買家說下載的音檔打不開或不完整
+
+請買家讓 AI 呼叫 `get_render_result`，拿回傳的 `sha256` 和 `bytes` 與下載到的檔案核對。不相符就是下載中途中斷，留下了殘缺的 WAV；音檔還在保留的一小時內就重新下載，過期了就重新渲染（會再扣一次渲染額度）。
 
 ### 停用與啟用
 
@@ -533,11 +552,13 @@ Portaly 後台把古箏商品的啟售開關關掉。這一步最快，而且不
 ### 9.2 回復古箏 Worker 的版本
 
 ```powershell
-npx wrangler@4.133.0 versions list --config wrangler.guzheng.jsonc
+npx wrangler@4.133.0 deployments status --config wrangler.guzheng.jsonc
 npx wrangler@4.133.0 rollback <要回去的 Version ID> --config wrangler.guzheng.jsonc -m "<原因>"
 ```
 
-- 預期：顯示已回復到該版本。再做一次第 5 節的檢查。
+- 第一個指令顯示現在生效的版本（`Version(s):` 那一行 `(100%)` 後面的 Version ID），先記下來，萬一回復錯了還能回來。
+- 「要回去的 Version ID」用你在那次部署之前記下的那一個（2.3）。沒有記到時才用 `npx wrangler@4.133.0 versions list --config wrangler.guzheng.jsonc` 查，並且依每一筆的建立時間與訊息來認，不要依排列順序。
+- 預期：顯示已回復到該版本。回復後再跑一次 `deployments status`，確認生效的就是你指定的版本，然後再做一次第 5 節的檢查。
 - 注意：每次 `secret put` 也會產生新版本。回到某個 secret 設定之前的版本，那個 secret 在該版本就不存在；回復後請用第 5 節「設定 secrets 之後」的檢查確認，缺了就重新 `secret put`。
 - 回復版本不會還原已經寫入的資料（金鑰、作品、用量）。
 
@@ -587,7 +608,7 @@ Aurora 自己出問題而原因不明時，用第一種（回復版本），因�
 |---|---|
 | 整條真實流程 | Portaly 真實付款 → Aurora 轉送 → 古箏發金鑰寄信，要到第 6 節才是第一次真機執行。 |
 | 渲染的 CPU 時間 | 本機量測（Node，13 代 i5）：約 100 秒 48 kHz 24-bit（程式上限附近）約需 4.7 秒 CPU，音符最密的情況約 5.6 秒；部署上限（60 秒 48 kHz）約需 2.3 秒。Cloudflare 的機器速度不同，實際值未知。`limits.cpu_ms` 已設為付費方案上限 300000（5 分鐘），預估有數十倍餘裕。 |
-| 渲染的記憶體 | 一個 Worker 執行個體上限 128 MB，而且多個渲染工作可能共用同一個執行個體。渲染時每個取樣點約佔 16 位元組的浮點聲道，加上完成的 WAV（24-bit 每個取樣點 6 位元組）。部署上限 2,880,000 個取樣點時，單一工作估計尖峰約 65 MB；兩件同時進行、時間完全重疊的最壞情況會接近 128 MB。約 100 秒 48 kHz 24-bit（程式上限附近）單一工作就約 110 MB。本機 workerd 不會強制這個上限，**無法在本機證實**，所以上限先設在保守值，並要求第 6 節的並發驗收。 |
+| 渲染的記憶體 | 一個 Worker 執行個體上限 128 MB，而且多個渲染工作可能共用同一個執行個體。渲染時每個取樣點約佔 16 位元組的浮點聲道，加上完成的 WAV（24-bit 每個取樣點 6 位元組）。部署上限 2,880,000 個取樣點時，單一工作估計尖峰約 65 MB；兩件同時進行、時間完全重疊、又落在同一個執行個體的最壞情況會接近 128 MB，仍可能超限。約 100 秒 48 kHz 24-bit（程式上限附近）單一工作就約 110 MB。本機 workerd 不會強制這個上限，**無法在本機證實**，所以上限先設在保守值。第 6 節的並發驗收也無法強迫兩件工作落在同一個執行個體，通過只代表風險降低，不是安全的證明。 |
 | 記憶體超限時買家看到什麼 | 渲染工作在回應前被終止時，工具回 `GUZHENG_RENDER_INTERRUPTED`，並說明已扣一次渲染。若連買家的請求本身也被終止，買家只會看到連線錯誤。兩種情況都已扣一次渲染額度，沒有自動退回。真機上實際是哪一種未驗證。 |
 | 寫入音檔時的記憶體 | 寫入儲存時每個 64 KiB 區塊會有一份短暫的複本，用完即釋放，程式沒有第二份完整的 WAV。儲存層自己在交易期間佔用多少記憶體，本機看不到，未驗證。 |
 | 用戶端中途斷線 | 渲染在單一請求內完成。依 Cloudflare 文件，用戶端斷線後工作可能被取消（`waitUntil` 最多再延 30 秒）。短曲幾乎不受影響；長曲遇到斷線可能白扣一次渲染額度。 |
@@ -642,7 +663,9 @@ Aurora 自己出問題而原因不明時，用第一種（回復版本），因�
 - **「重寄」會重新啟用已停用或已退款的訂單**，並寄出一把可用的新金鑰。這是與 Aurora 共用的既有行為，這一版沒有改；操作上的規則見第 7、8 節：已停用或已退款的訂單不要按「重寄」。
 - 全站額度與個人額度之間有一個很小的空檔：先看全站額度、再扣個人次數、最後才占用全站額度。只有在另一件渲染剛好在這個空檔占走全站最後一個名額時，買家才會被扣一次而沒有渲染。
 - 下載時不再重算整個檔案的 SHA-256，改為逐塊核對渲染時記下的摘要。買家仍可用渲染結果裡的 `sha256` 自行核對下載的檔案。
-- 下載中途若音檔到期（保留一小時）或儲存內容異常，下載會中斷，買家收到的位元組數會少於 `bytes`，重新下載或重新渲染即可。
+- 下載中途若音檔到期（保留一小時）、連線中斷或儲存內容異常，下載會中斷，買家手上會留下一個殘缺的 WAV，位元組數少於 `bytes`。下載後應以 `get_render_result` 回傳的 `sha256` 核對檔案，不相符就重新下載或重新渲染。
+- **兩件 60 秒 48 kHz 的渲染若落在同一個執行個體，仍可能超過 128 MB。** 單一工作估計約 63 MB，兩件完全重疊時合計接近上限；會不會落在同一個執行個體由 Cloudflare 決定，並發驗收通過也不能排除。發生時買家會看到 `GUZHENG_RENDER_INTERRUPTED`，並被扣一次渲染額度，沒有自動退回。買家降低取樣率或縮短曲子後重試即可；回報變多就照「調整渲染上限」把上限調低。
+- **下載途中訂單被退款或金鑰被停用時，當次下載仍會傳完**，下一次請求才被拒絕。金鑰只在每次請求開始時檢查一次。
 - 整店只有一個 Webhook：Aurora Worker 故障或被回復到沒有轉送的版本時，古箏訂單就不會自動發金鑰。
 - 兩個 Worker 必須使用同一把加密金鑰；在 Portaly 更換金鑰時要同時更新兩邊。
 - **Portaly 的簽章只涵蓋通知裡的訂單資料，不涵蓋事件種類，也沒有時間戳**（Portaly 的格式限制，Aurora 既有設計，這一版沒有改）。拿得到任一份已簽章通知原文的人，可以把事件改成退款來停用那筆訂單的金鑰，或重放舊通知。轉送不會暴露原文，日誌只記狀態碼，取得門檻很高。受影響的是那筆訂單的買家；被誤停時在管理頁按「啟用」即可恢復。
