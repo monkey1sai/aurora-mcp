@@ -47,6 +47,27 @@ function successorFields(project, trusted, issued) {
   return [...inferredFields(project)].filter(([key, field]) => sameGuzhengValue(trusted.get(key), field) || issued?.(key, field));
 }
 
+// An arranged import may retain its assignment after a velocity-only edit.
+// Compare complete events after merging. Restating an unchanged field must
+// neither invalidate the assignment nor manufacture missing evidence.
+function assignmentEvidence(snapshot, project, trusted, assigned) {
+  if (!assigned.size) return trusted;
+  const evidence = new Map(trusted);
+  const before = inferredFields(snapshot);
+  const byId = score => new Map(score.tracks[0].events.map(event => [event.id, event]));
+  const original = byId(snapshot), merged = byId(project);
+  for (const key of assigned) {
+    evidence.delete(key);
+    const old = before.get(key);
+    if (!old || !verifyField(trusted, old)) continue;
+    const next = merged.get(old.eventId);
+    if (next && sameGuzhengValue({ ...original.get(old.eventId), vel: next.vel }, next)) {
+      evidence.set(key, { ...old, vel: next.vel });
+    }
+  }
+  return evidence;
+}
+
 const workKey = workId => 'guzheng-work:' + workId;
 const unavailable = () => fail('GUZHENG_WORK_UNAVAILABLE', 'Guzheng work context is unavailable');
 const recordFor = (callerId, project, fields) =>
@@ -132,17 +153,9 @@ export function createGuzhengWorkService({ storage, resolveCaller } = {}) {
         const groups = replacement === undefined ? notation.groups : replacement;
         const { project, verified: claims } = prepareBuyerNotes(snapshot, changes, groups, notation.claims);
         const verified = new Set(claims.map(claimKey));
-        // A velocity-only edit cannot choose a finger. Renew evidence for
-        // an arranged import only if the prior exact assignment was trusted.
         const assigned = new Set(notation.assigned);
-        const previous = assigned.size ? inferredFields(snapshot) : new Map();
-        const velocities = new Set(changes.filter(note => Object.keys(note).every(k => k === 'id' || k === 'vel')).map(note => note.id));
-        const fields = successorFields(project, trusted, (key, field) => {
-          if (verified.has(key)) return true;
-          const old = previous.get(key);
-          return assigned.has(key) && velocities.has(field.eventId) && old && verifyField(trusted, old) &&
-            sameGuzhengValue({ ...old, vel: field.vel }, field);
-        });
+        const evidence = assignmentEvidence(snapshot, project, trusted, assigned);
+        const fields = successorFields(project, evidence, key => verified.has(key));
         const active = new Map(fields);
         const nextNotation = { groups, claims, assigned: [...assigned].filter(key => active.has(key)) };
         return { result: { project }, fields, nextNotation };

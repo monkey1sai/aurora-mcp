@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { localBuyer } from '../../tools/guzheng/buyer-notes/local.mjs';
+import { createGuzhengWorkService } from '../guzheng-performance/index.mjs';
+import { createProject } from '../../src/creation/project.js';
+import { GUZHENG_21 } from '../../src/creation/guzheng/contract/score.js';
 import { buyerPlayback, buyerVoiceBudget } from '../../src/creation/guzheng/performance/buyer-score.js';
 import { renderPlan } from '../../src/creation/render.js';
 import { guzhengPerformancePlan } from '../../src/creation/guzheng/contract/performance.js';
@@ -171,4 +174,75 @@ test('an otherwise legal finger change that invalidates another imported assignm
   assert.match(rejected.data.message, /d\.rightFinger.*solver/);
   assert.equal(service.writes(), count);
   assert.deepEqual(await read(), work);
+});
+
+// Reopen the real service on a clone of the same revision for every branch.
+async function arrangedFixture() {
+  const rows = new Map();
+  const open = () => createGuzhengWorkService({ resolveCaller: () => 'fixture', storage: {
+    transaction: fn => fn({
+      get: key => structuredClone(rows.get(key)),
+      put: (key, value) => rows.set(key, structuredClone(value)),
+    }),
+  } });
+  const project = createProject({ instrument: GUZHENG_21, axes: { rhythm: { bpm: 60, bars: 4 } } });
+  const { workId } = await open().create({ project });
+  const key = 'guzheng-work:' + workId;
+  const patch = (revision, note) => open().writeNotes({ workId, expectedRevision: revision, notes: [note] });
+  const arrange = async rightFinger => {
+    const current = await open().readScore({ workId });
+    const { performance, ...request } = fingerChange(current, 'chime', rightFinger);
+    return open().arrange({ ...request, ...performance });
+  };
+  await patch(0, { ...imported('chime', 1, 62, 11, 'thumb'), dur: 0.6 });
+  assert.equal((await arrange('index')).status, 'applied');
+  const base = rows.get(key);
+  assert.equal(base.revision, 2);
+  assert.equal(base.fields.length, 1);
+  assert.equal(base.notation.assigned.length, 1);
+  return { patch, arrange, row: () => rows.get(key), reset: () => rows.set(key, structuredClone(base)) };
+}
+
+test('all equivalent velocity patches retain identical evidence through addition, reversal and reopen', async () => {
+  const { patch, arrange, row, reset } = await arrangedFixture();
+  const unchanged = Object.entries({ dur: 0.6, beat: 1, note: 62, techniques: {} });
+  let third, fifth;
+  for (let mask = 0; mask < 2 ** unchanged.length; mask++) {
+    reset();
+    const extra = Object.fromEntries(unchanged.filter((_, i) => mask & (1 << i)));
+    await patch(2, { id: 'chime', vel: 0.52, ...extra });
+    third ??= row();
+    assert.deepEqual(row(), third);
+    assert.equal(row().fields[0][1].vel, 0.52);
+    await patch(3, { id: 'far', beat: 8, note: 64, vel: 0.47, dur: 0.4, techniques: { string: 10 } });
+    await patch(4, { id: 'chime', vel: 0.51 });
+    fifth ??= row();
+    assert.deepEqual(row(), fifth);
+    assert.equal(row().notation.assigned.length, 1);
+    assert.equal((await arrange('thumb')).status, 'applied');
+    assert.equal(row().project.tracks[0].events[0].guzheng.rightFinger.value, 'thumb');
+  }
+});
+
+test('a real event change or missing or mismatched trust cannot renew an assigned finger', async () => {
+  const { patch, arrange, row, reset } = await arrangedFixture();
+  for (const extra of [{ dur: 0.61 }, { beat: 1.02 }, { note: 63 }, { techniques: { pluck: 'soft' } },
+    { techniques: { hand: 'right' } }, { techniques: { rightFinger: 'index' } }]) {
+    for (const velocity of [{}, { vel: 0.52 }]) {
+      reset();
+      await patch(2, { id: 'chime', ...velocity, ...extra });
+      assert.equal(row().fields.length, 0);
+      assert.equal(row().notation?.assigned?.length ?? 0, 0);
+      assert.equal((await arrange('thumb')).conflicts[0].code, 'protected-field');
+      assert.equal(row().revision, 3);
+    }
+  }
+  for (const corrupt of [fields => fields.splice(0), fields => { fields[0][1].eventId = 'impostor'; },
+    fields => { fields[0][1].vel = 0.52; }]) {
+    reset();
+    corrupt(row().fields);
+    await patch(2, { id: 'chime', vel: 0.52, dur: 0.6 });
+    assert.equal(row().fields.length, 0);
+    assert.equal((await arrange('thumb')).conflicts[0].code, 'protected-field');
+  }
 });
