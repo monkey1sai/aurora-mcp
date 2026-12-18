@@ -5,6 +5,7 @@ import {
 import { guzhengPerformancePlan } from '../contract/performance.js';
 import { solveGuzheng } from './solver.js';
 import { DAMP_SECONDS } from './physical.js';
+import { GUZHENG_VOICE_FRAMES, guzhengStrokes, guzhengVoiceFrames } from '../../../dsp/guzheng/voices.js';
 
 // A chord's beat remains the written beat. Spread attacks on a private playback
 // copy only, so retries, reads and partial edits never accumulate delays.
@@ -50,6 +51,21 @@ export function buyerPlayback(project) {
     event.guzheng.string = { value: fields.string, source: 'inferred', protected: false };
   }
   return validateProject(playback);
+}
+
+// Count playback (including chord spreading and inferred strings), never the
+// written durations. Each active track has its own DSP scheduling limit.
+export function buyerVoiceBudget(playback, { sampleRate, frames, tailSeconds }) {
+  const { tracks, seed, bpm } = guzhengPerformancePlan(playback);
+  let used = 0;
+  for (const { trackIndex, events } of tracks) {
+    if (playback.tracks[trackIndex].mute) continue;
+    const strokes = guzhengStrokes(events, bpm, seed);
+    used = Math.max(used, guzhengVoiceFrames(strokes, bpm, sampleRate, frames));
+  }
+  const excess = Math.max(0, used - GUZHENG_VOICE_FRAMES);
+  return { sampleRate, tailSeconds, used, limit: GUZHENG_VOICE_FRAMES, excess, fits: !excess,
+    ...(excess ? { code: 'GUZHENG_RENDER_LIMIT', message: `Voice frames ${used} exceed ${GUZHENG_VOICE_FRAMES} by ${excess}. Add techniques.damp, reduce accompaniment or lower sampleRate.` } : {}) };
 }
 
 export function writeBuyerNotes(snapshot, notes) {

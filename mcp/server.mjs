@@ -9,7 +9,7 @@ import { GUZHENG_21, sameGuzhengValue, validateAuthoredGuzhengEvents, withGuzhen
 import { inspectTimbreStatic } from '../src/creation/timbre-analysis.js';
 import { renderPlan } from '../src/creation/render.js';
 import { GUZHENG_21_TUNING } from '../src/creation/guzheng/contract/score.js';
-import { ARPEGGIO_STEP } from '../src/creation/guzheng/performance/buyer-score.js';
+import { ARPEGGIO_STEP, buyerPlayback, buyerVoiceBudget } from '../src/creation/guzheng/performance/buyer-score.js';
 import { DAMP_SECONDS, PREPRESS_SECONDS, RING_SECONDS } from '../src/creation/guzheng/performance/physical.js';
 const obj = fields => z.object(fields).strict();
 const reply = (status, data) => ({ content: [{ type: 'text', text: JSON.stringify({ status, data }) }], structuredContent: { status, data } });
@@ -183,6 +183,7 @@ export function createGuzhengServer(adapters = {}) {
     limits: 'Batch 1..8192 distinct ids. Up to 8192 total events. Rejected notes leave the score unchanged. A write costs one request, no render. Quotas reset at UTC midnight. Include tailSeconds (default 2, loop 0) in renderLimits. Stereo PCM 16 or 24 bit.',
     pitch: 'Strings 1..21. Ordinary MIDI 38..89. Press with left hand, pluck with right. Include string for bends and vibrato. Relative to open string, note plus bend cents ± vibrato depth must stay within 0..300 cents. All offsetBeats within 0..dur. Bend offsets strictly increase. Harmonic note = round(open MIDI + 12 log2(partial)), no bend or vibrato.',
     gestures: 'Glissando ascending goes to a smaller string number, descending to a larger one. Allow >=18 ms per string including endpoints. No tremolo or harmonic with glissando. Arpeggio: use the same beat and group, distinct order from 0. Delay = order × ' + ARPEGGIO_STEP + ' beats. Leave room for dur after delay.',
+    voiceBudgets: 'compose_music notes are saved even if voiceBudgets warns about total voice frames at 24000 or 48000 Hz with a 2 s tail. Check validate_project.data.voiceBudget for your exact options. Add techniques.damp, reduce accompaniment or lower sampleRate if over budget.',
     noteSchema,
   };
   register('get_capabilities', 'Inspect writing examples, noteSchema, technique ranges, tuning, buyer quotas and render limits including tail. ' + voicing, obj({}), () => ({
@@ -202,24 +203,53 @@ export function createGuzhengServer(adapters = {}) {
     (input, ctx) => callWork('create', { project: P.createProject({ ...input, instrument: GUZHENG_21 }) }, ctx), false);
   register('resize_project', 'Set the length in beats of the current guzheng work.', S.GuzhengWorkResize.extend({ project }),
     (input, ctx) => callWork('resize', input, ctx), false);
-  register('compose_music', 'Write or patch notes by id with workId and expectedRevision. See get_capabilities.writing for technique constraints and legacy restoreScore. Alternatively send project with scene or performance. For note intent repeat trackIndex and eventId in scope and intent. ' +
-    sameString + ' Example notes: ' + JSON.stringify(sameStringExample), compose,
-    ({ scene, performance, notes, restoreScore, ...work }, ctx) => {
-      if (notes) return callWork('writeNotes', { ...work, notes }, ctx);
-      if (restoreScore) return callWork('restoreScore', work, ctx);
-      if (!performance) return callWork('compose', { ...work, scene }, ctx);
-      const { scope, intent } = performance;
-      if (intent?.kind === 'note') {
-        if (scope.trackIndex !== intent.trackIndex || scope.eventId !== intent.eventId) {
-          P.fail('INVALID_ARGUMENT', 'Note intent must match the scoped track and event');
-        }
-        const track = P.track(work.project, scope.trackIndex);
-        if (!track.events.some(event => event.type === 'on' && event.id === scope.eventId)) {
-          P.fail('NOT_FOUND', 'Guzheng event not found on the selected track');
-        }
+  function composeWork({ scene, performance, notes, restoreScore, ...work }, ctx) {
+    if (notes) return callWork('writeNotes', { ...work, notes }, ctx);
+    if (restoreScore) return callWork('restoreScore', work, ctx);
+    if (!performance) return callWork('compose', { ...work, scene }, ctx);
+    const { scope, intent } = performance;
+    if (intent?.kind === 'note') {
+      if (scope.trackIndex !== intent.trackIndex || scope.eventId !== intent.eventId) {
+        P.fail('INVALID_ARGUMENT', 'Note intent must match the scoped track and event');
       }
-      return callWork('arrange', { ...work, scope, intent }, ctx);
-    }, false);
+      const track = P.track(work.project, scope.trackIndex);
+      if (!track.events.some(event => event.type === 'on' && event.id === scope.eventId)) {
+        P.fail('NOT_FOUND', 'Guzheng event not found on the selected track');
+      }
+    }
+    return callWork('arrange', { ...work, scope, intent }, ctx);
+  }
+  // Keep data identical to readScore for strict tools that consume it.
+  // The preview belongs to the reply, never to the stored project.
+  server.registerTool('compose_music', {
+    description: 'Write or patch notes by id with workId and expectedRevision. Check voiceBudgets even after a successful write. See get_capabilities.writing for technique constraints and legacy restoreScore. Alternatively send project with scene or performance. For note intent repeat trackIndex and eventId in scope and intent. ' +
+      sameString + ' Example notes: ' + JSON.stringify(sameStringExample),
+    inputSchema: compose,
+    outputSchema: S.Output.extend({ voiceBudgets: z.array(z.record(z.string(), z.unknown())).optional() }),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  }, async (args, ctx) => {
+    let data;
+    try {
+      if (args.project) P.validateProject(args.project);
+      data = await composeWork(args, ctx);
+    } catch (error) {
+      return { ...reply('error', { code: error.code || 'INVALID_ARGUMENT', message: error.message }), isError: true };
+    }
+    if (!args.notes) return reply(data.status || 'validated', data);
+    let voiceBudgets;
+    try {
+      const playback = buyerPlayback(data.project);
+      voiceBudgets = [24000, 48000].map(sampleRate =>
+        buyerVoiceBudget(playback, renderPlan(playback, { sampleRate })));
+    } catch (error) {
+      // An unavailable preview (e.g. music plus tail > 180 s) must not
+      // turn an already stored edit into a failed write or invite retries.
+      voiceBudgets = [{ fits: false, code: error.code || 'PREVIEW_UNAVAILABLE', message: 'Saved. Validate with the intended render options.' }];
+    }
+    const status = voiceBudgets.every(b => b.fits) ? 'validated' : 'saved-with-warning';
+    const structuredContent = { status, data, voiceBudgets };
+    return { content: [{ type: 'text', text: JSON.stringify(structuredContent) }], structuredContent };
+  });
   register('validate_project', 'Read the current score with {workId,readScore:true}. For solver conflicts and render limits including tail, send {workId,project,options}.', read.extend({
     project: project.optional(), readScore: z.literal(true).optional(),
   }).refine(a => a.readScore ? !a.project && !a.options : !!a.project, 'Supply project or readScore:true without options.'),
