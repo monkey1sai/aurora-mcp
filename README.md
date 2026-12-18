@@ -230,6 +230,12 @@ tools/                      serve（含 https／區網模式與自簽憑證 self
 tools/video/, docs/video/    宣傳影片的錄製工具（無頭 Chrome 錄製真實 App）、動態字幕與分鏡
 ```
 
+## Product information 商品資訊
+
+本專案提供 Portaly 上 Aurora 商品的原始碼。
+
+商品上架、下架，或版本、價格及交付方式變更時，維護者須同步更新商店內部的商品清單（`docs/products.md`）。
+
 ## License 授權
 
 [MIT](LICENSE) © 2026 pixbvr。這個專案由 [Claude Code](https://claude.com/claude-code) 打造。
