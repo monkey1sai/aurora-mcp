@@ -122,7 +122,210 @@ async function poll() {
 async function disconnect(){const id=room;room=null;clearInterval(pollTimer);pollTimer=null;stop();cancel(false);$('connect-browser').disabled=false;$('disconnect-browser').disabled=true;if(id)await request('/rooms/'+id,'DELETE').catch(()=>{});$('room-status').textContent='AI 控制已停用，播放已停止。';}
 action('disconnect-browser',disconnect);
 window.addEventListener('pagehide',()=>{stop();cancel(false);clearInterval(pollTimer);if(room)fetch('/rooms/'+room,{method:'DELETE',keepalive:true}).catch(()=>{});});
+
+const privateGuzhengUuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const privateGuzhengUnavailable = () => new Error('Private guzheng artifact unavailable');
+const mediaType = response => response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+
+async function privateGuzhengStatus(response, requestId, jobId) {
+  const type = mediaType(response);
+  let rpc;
+  if (type === 'application/json') rpc = await response.json();
+  else if (type === 'text/event-stream') {
+    const frames = (await response.text()).split(/\r?\n\r?\n/).map(frame => frame.split(/\r?\n/)
+      .filter(line => line.startsWith('data:')).map(line => line.slice(5).replace(/^ /, '')).join('\n')).filter(Boolean);
+    if (frames.length !== 1) throw privateGuzhengUnavailable();
+    rpc = JSON.parse(frames[0]);
+  }
+  if (rpc?.jsonrpc !== '2.0' || rpc.id !== requestId || rpc.error || !rpc.result || rpc.result.isError) {
+    throw privateGuzhengUnavailable();
+  }
+  const { structuredContent, content } = rpc.result;
+  const envelope = structuredContent ?? (content?.length === 1 && content[0].type === 'text'
+    ? JSON.parse(content[0].text) : null);
+  const info = envelope?.data;
+  if (envelope?.status !== 'artifact-ready' || info?.status !== 'artifact-ready' || info.renderer !== 'private-local' ||
+      info.id !== jobId || !Number.isSafeInteger(info.expiresAt) || info.expiresAt <= Date.now() ||
+      !Number.isSafeInteger(info.bytes) || info.bytes <= 44 || info.bytes > 32_000_000 ||
+      typeof info.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(info.sha256)) throw privateGuzhengUnavailable();
+  return info;
+}
+
+async function privateGuzhengWav(response, expected, signal) {
+  if (mediaType(response) !== 'audio/wav' || response.headers.get('content-length') !== String(expected) ||
+      !response.headers.get('cache-control')?.split(',').some(value => value.trim().toLowerCase() === 'no-store') ||
+      !response.body) throw privateGuzhengUnavailable();
+  const bytes = new Uint8Array(expected), reader = response.body.getReader();
+  let offset = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) break;
+      if (offset + value.byteLength > expected) throw privateGuzhengUnavailable();
+      bytes.set(value, offset);
+      offset += value.byteLength;
+    }
+  } finally { reader.releaseLock(); }
+  if (offset !== expected) throw privateGuzhengUnavailable();
+  // The private host returns the canonical 44-byte header emitted by encodePcmWav.
+  const header = new DataView(bytes.buffer), rate = header.getUint32(24, true), bits = header.getUint16(34, true);
+  const block = 2 * bits / 8;
+  if (header.getUint32(0) !== 0x52494646 || header.getUint32(8) !== 0x57415645 ||
+      header.getUint32(12) !== 0x666d7420 || header.getUint32(36) !== 0x64617461 ||
+      header.getUint32(4, true) !== expected - 8 || header.getUint32(16, true) !== 16 ||
+      header.getUint16(20, true) !== 1 || header.getUint16(22, true) !== 2 ||
+      ![16000, 24000, 44100, 48000].includes(rate) || ![16, 24].includes(bits) ||
+      header.getUint32(28, true) !== rate * block || header.getUint16(32, true) !== block ||
+      header.getUint32(40, true) !== expected - 44 || (expected - 44) % block !== 0) throw privateGuzhengUnavailable();
+  return bytes;
+}
+
+async function fetchPrivateGuzheng(origin, jobId, passcode, requestId, signal) {
+  async function access(path, method, headers, body) {
+    signal.throwIfAborted();
+    const url = new URL(path, origin).href;
+    // Keep the browser-generated Origin for the status POST while omitting Referer.
+    const referrer = method === 'POST' ? { referrerPolicy: 'same-origin', referrer: '' } : { referrerPolicy: 'no-referrer' };
+    const response = await fetch(url, { method, body, headers: { ...headers, authorization: 'Bearer ' + passcode },
+      signal, mode: 'same-origin', credentials: 'omit', redirect: 'error', cache: 'no-store', ...referrer });
+    if (!response.ok || response.redirected || response.url !== url) throw privateGuzhengUnavailable();
+    return response;
+  }
+  const statusResponse = await access('/mcp', 'POST', {
+    'content-type': 'application/json', accept: 'application/json, text/event-stream',
+  }, JSON.stringify({ jsonrpc: '2.0', id: requestId, method: 'tools/call',
+    params: { name: 'get_render_result', arguments: { id: jobId } } }));
+  const info = await privateGuzhengStatus(statusResponse, requestId, jobId);
+  if (info.expiresAt <= Date.now()) throw privateGuzhengUnavailable();
+  const response = await access('/jobs/' + jobId + '/audio', 'GET', { accept: 'audio/wav' });
+  const bytes = await privateGuzhengWav(response, info.bytes, signal);
+  const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), b => b.toString(16).padStart(2, '0')).join('');
+  signal.throwIfAborted();
+  if (digest !== info.sha256 || info.expiresAt <= Date.now()) throw privateGuzhengUnavailable();
+  return { bytes, expiresAt: info.expiresAt };
+}
+
+function mountPrivateGuzheng() {
+  const url = new URL(location.href);
+  if (!['http:', 'https:'].includes(url.protocol) || !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) return;
+
+  const panel = document.createElement('section'), heading = document.createElement('h3');
+  const controls = document.createElement('div'), feedback = document.createElement('p');
+  heading.id = 'private-guzheng-title';
+  heading.textContent = '私人古箏成品';
+  panel.setAttribute('aria-labelledby', heading.id);
+  controls.className = 'inline';
+  feedback.setAttribute('role', 'status');
+  feedback.textContent = '輸入工作 ID 與本次授權金鑰，以播放或下載 WAV。';
+  panel.append(heading);
+  function input(id, title, type) {
+    const label = document.createElement('label'), field = document.createElement('input');
+    label.textContent = title;
+    field.id = id;
+    field.type = type;
+    field.autocomplete = 'off';
+    field.spellcheck = false;
+    field.autocapitalize = 'none';
+    label.append(field);
+    panel.append(label);
+    return field;
+  }
+  const jobInput = input('private-guzheng-job', '私人工作 ID', 'text');
+  const keyInput = input('private-guzheng-key', '本次授權金鑰', 'password');
+  let current = null, requestId = 0;
+
+  function dispose(operation) {
+    current = null;
+    operation.controller.abort();
+    clearTimeout(operation.timer);
+    if (operation.source) {
+      operation.source.onended = null;
+      try { operation.source.stop(); } catch {}
+      operation.source.disconnect();
+    }
+    if (operation.context) void operation.context.close().catch(() => {});
+    if (operation.url) URL.revokeObjectURL(operation.url);
+  }
+  function clear(message) {
+    keyInput.value = '';
+    if (current) dispose(current);
+    feedback.textContent = message;
+  }
+  async function operate(playback) {
+    const jobId = jobInput.value.trim().toLowerCase();
+    let passcode = keyInput.value.trim();
+    clear('正在驗證私人工作…');
+    if (!privateGuzhengUuid.test(jobId) || !/^[!-~]+$/.test(passcode)) {
+      feedback.textContent = '請輸入有效工作 ID 與本次授權金鑰。';
+      return;
+    }
+    const operation = current = { controller: new AbortController() };
+    const { signal } = operation.controller;
+    try {
+      if (playback) {
+        operation.context = new AudioContext();
+        await operation.context.resume();
+        if (operation.context.state !== 'running') throw privateGuzhengUnavailable();
+      }
+      let artifact;
+      try { artifact = await fetchPrivateGuzheng(url.origin, jobId, passcode, ++requestId, signal); }
+      finally { passcode = ''; }
+      const { bytes, expiresAt } = artifact;
+      if (playback) {
+        const buffer = await operation.context.decodeAudioData(bytes.buffer);
+        signal.throwIfAborted();
+        if (expiresAt <= Date.now()) throw privateGuzhengUnavailable();
+        const source = operation.source = operation.context.createBufferSource();
+        source.buffer = buffer;
+        source.connect(operation.context.destination);
+        source.onended = () => { if (current === operation) clear('私人播放已結束。'); };
+        source.start();
+        operation.timer = setTimeout(() => { if (current === operation) clear('私人工作已到期。'); }, expiresAt - Date.now());
+        feedback.textContent = '正在播放已驗證的私人 WAV。';
+      } else {
+        signal.throwIfAborted();
+        if (expiresAt <= Date.now()) throw privateGuzhengUnavailable();
+        operation.url = URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' }));
+        const link = document.createElement('a');
+        link.href = operation.url;
+        link.download = 'aurora-guzheng.wav';
+        document.body.append(link);
+        try { link.click(); } finally { link.remove(); }
+        operation.timer = setTimeout(() => { if (current === operation) dispose(operation); }, 1000);
+        feedback.textContent = '已送出私人 WAV 下載。';
+      }
+    } catch {
+      if (current === operation) clear('無法使用私人 WAV。請重新輸入本次授權金鑰並確認工作仍有效。');
+    } finally { passcode = ''; }
+  }
+  function button(id, title, onClick) {
+    const control = document.createElement('button');
+    control.id = id;
+    control.type = 'button';
+    control.textContent = title;
+    control.addEventListener('click', onClick);
+    controls.append(control);
+  }
+  const stopPrivate = () => clear('已停止私人播放與取檔。');
+  button('private-guzheng-play', '私人播放', () => operate(true));
+  button('private-guzheng-download', '私人下載 WAV', () => operate(false));
+  button('private-guzheng-stop', '停止私人操作', stopPrivate);
+  jobInput.addEventListener('input', () => clear('請輸入此工作的本次授權金鑰。'));
+  keyInput.addEventListener('input', () => {
+    if (current) {
+      dispose(current);
+      feedback.textContent = '可使用本次授權金鑰重新操作。';
+    }
+  });
+  $('stop').addEventListener('click', stopPrivate);
+  window.addEventListener('pagehide', stopPrivate);
+  panel.append(controls, feedback);
+  $('cloud-job').after(panel);
+}
+
 $('endpoint').value=location.origin+'/mcp';$('recipe-label').hidden=true;$('style-label').hidden=true;sync();
+mountPrivateGuzheng();
 // Cloud jobs store a public, expiring composition. Rendering is explicitly performed by this browser.
 const job=new URLSearchParams(location.search).get('job');
 if(job){try{

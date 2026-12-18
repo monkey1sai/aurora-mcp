@@ -61,6 +61,35 @@ async function refund(env, orderId, email) {
   }
 }
 
+// The Portaly store has one webhook for every product. A correctly signed notice for the guzheng
+// product is handed to the guzheng Worker through its service binding, which verifies the same
+// signature again and keeps its own orders and keys. Without both settings nothing is forwarded.
+const forwards = (env, data) => configured(env.GUZHENG_PRODUCT_ID) && typeof env.GUZHENG_WEBHOOK?.fetch === 'function' &&
+  text(data.productId) === env.GUZHENG_PRODUCT_ID.trim();
+
+// The destination and path are fixed here; nothing from the request chooses them.
+async function forward(env, bytes, headers) {
+  let status;
+  try {
+    const response = await env.GUZHENG_WEBHOOK.fetch('https://guzheng-mcp' + WEBHOOK_PATH, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-portaly-signature': headers.get('x-portaly-signature') ?? '' },
+      body: bytes,
+    });
+    status = response.status;
+    await response.body?.cancel();
+  } catch {
+    status = 0;
+  }
+  // Never log the signature or buyer data.
+  console.log('portaly webhook forwarded: status=' + status);
+  // Portaly retries on a server error, so a failed hand-over must never look delivered.
+  if (!(status >= 200 && status <= 599)) return json({ error: 'FORWARD_FAILED' }, 502);
+  if (status >= 400) return json({ error: 'FORWARD_FAILED' }, status);
+  // A status that cannot carry a body is still a delivered notice.
+  return json({ status: 'forwarded' }, [204, 205, 304].includes(status) ? 200 : status);
+}
+
 export async function handleWebhook(bytes, headers, env) {
   if (![env.PORTALY_WEBHOOK_SECRET, env.PORTALY_PRODUCT_ID, env.PUBLIC_ORIGIN].every(configured)) {
     console.error('portaly webhook is not configured');
@@ -88,6 +117,7 @@ export async function handleWebhook(bytes, headers, env) {
   }
   const ours = text(data.productId) === env.PORTALY_PRODUCT_ID.trim();
   console.log(`portaly webhook accepted: event=${text(body?.event).slice(0, 20)} productMatches=${ours}`);
+  if (!ours && forwards(env, data)) return forward(env, bytes, headers);
   if (!ours || !['paid', 'refund'].includes(body?.event)) return json({ status: 'ignored' });
   const orderId = text(data.id), email = normalizeEmail(text(data.customerData?.email));
   if (body.event === 'refund' && orderId) return refund(env, orderId, email);

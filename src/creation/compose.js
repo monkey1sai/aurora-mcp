@@ -15,9 +15,23 @@ import { songDuration } from '../demo/resolve.js';
 import { CATEGORIES } from '../presets/index.js';
 import { AXES, copy, bounded, choice, fail, validateProject, createProject, edited, track, axesWithDefaults, patchFromPreset, presetCatalog } from './project.js';
 import { timbreCatalog } from './timbre-engine.js';
+import { GUZHENG_21_TUNING, withGuzhengEventIds } from './guzheng/contract/score.js';
+export { applyGuzhengPerformance, guzhengPerformancePlan } from './guzheng/contract/performance.js';
+
+function checkScoreReplacement(t) {
+  if (t.instrument && t.events.some(event => event.type === 'on')) {
+    fail('GUZHENG_SCORE_EXISTS', 'Use a scoped performance edit or explicitly replace the guzheng score');
+  }
+}
+
+function nearestGuzhengPitch(note) {
+  return GUZHENG_21_TUNING.reduce((best, pitch) => Math.abs(pitch - note) <= Math.abs(best - note) ? pitch : best);
+}
 
 export function compose(project) {
   return edited(project, p => {
+    const main = track(p);
+    checkScoreReplacement(main);
     const { motive: m, rhythm: r, harmony: h, expression: e } = p.axes, rng = makeRng(p.seed), scale = SCALES[h.scale];
     const root = (h.octave + 1) * 12 + h.root, length = p.lengthBeats;
     const quantize = n => {
@@ -42,7 +56,9 @@ export function compose(project) {
       }
       cycle++;
     }
-    track(p).events = events;
+    main.events = main.instrument
+      ? [...main.events, ...withGuzhengEventIds(events.map(event => ({ ...event, note: nearestGuzhengPitch(event.note) })))]
+      : events;
   });
 }
 export const SFX_TYPES = ['impact', 'whoosh', 'riser', 'downer', 'ambience', 'ui', 'alarm', 'footstep', 'laser'];
@@ -285,18 +301,34 @@ export function loadTour(id, mode = 'final') {
   if (mode === 'timeline') for (const e of tourControlEvents(t, { rate: 16 })) events.push({ beat: e.time * p.globals['global.bpm'] / 60, type: e.type, values: e.values });
   p.tracks[0].events = events; return validateProject(p);
 }
+function controlsPhraseMacro(event, index) {
+  const id = 'macro' + (index + 1);
+  return event.index === index || event.id === id || Object.hasOwn(event.values ?? {}, id);
+}
+
 /** Preset audition phrase; 'auto' picks the website ▶ demo phrase for the patch, macroRides adds its moving macro knobs. */
 export function applyPhrase(project, phrase = 'auto', index = 0, { macroRides = false, demoMacros } = {}) {
   const t0 = track(project, index), factory = PRESETS.find(x => x.name === t0.patch.name);
   if (phrase === 'auto') phrase = factory?.demo && PHRASES[factory.demo] ? factory.demo : DEMO_FOR_CATEGORY[t0.patch.category] || 'keys';
   const def = PHRASES[phrase]; if (!def) fail('NOT_FOUND', 'Unknown phrase ' + phrase);
   return edited(project, p => {
-    const t = track(p, index); p.lengthBeats = def.lengthBeats; p.globals['global.bpm'] = def.bpm; t.events = copy(def.events);
+    const t = track(p, index);
+    checkScoreReplacement(t);
+    const automation = t.instrument ? t.events : [];
+    if (automation.some(event => event.beat > def.lengthBeats || event.beat + (event.beats ?? 0) > def.lengthBeats + 1e-6)) {
+      fail('GUZHENG_AUTOMATION_CONFLICT', 'Existing guzheng automation extends beyond the phrase length');
+    }
+    p.lengthBeats = def.lengthBeats; p.globals['global.bpm'] = def.bpm;
+    let events = copy(def.events);
     if (macroRides) {
       const values = [1, 2, 3, 4].map(i => +(t.patch.params['macro' + i] ?? 0));
       const rides = planMacroRides({ lengthBeats: def.lengthBeats, demoMacros: demoMacros ?? factory?.demoMacros ?? null, macros: t.patch.macros, values });
-      t.events = withMacroRides({ ...def, events: t.events, loop: false }, rides, values).events;
+      if (rides.some(ride => automation.some(event => controlsPhraseMacro(event, ride.index)))) {
+        fail('GUZHENG_AUTOMATION_CONFLICT', 'Phrase macro rides would change an existing guzheng macro automation lane');
+      }
+      events = withMacroRides({ ...def, events, loop: false }, rides, values).events;
     }
+    t.events = t.instrument ? [...automation, ...withGuzhengEventIds(events)] : events;
   });
 }
 export function catalog() {

@@ -6,6 +6,8 @@ import { randomUUID, createHash } from 'node:crypto';
 import { ResourceTemplate } from '@modelcontextprotocol/server';
 import { fail, validateProject } from '../src/creation/project.js';
 import { renderPlan } from '../src/creation/render.js';
+import { bindGuzhengWork, guzhengDenied, privateGuzhengAccess, usesGuzheng } from './guzheng/samples.mjs';
+import { privateDirectoryReader } from './guzheng/directory.mjs';
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OUT = path.join(ROOT, 'renders', 'mcp');
 const TTL = 3600000;
@@ -21,8 +23,10 @@ export function artifactBudgetFromEnv(env = process.env) {
   const bytes = Number(raw); if (!Number.isSafeInteger(bytes) || bytes < 60000000 || bytes > 10000000000) throw new Error('AURORA_ARTIFACT_BUDGET_BYTES must be an integer from 60000000 to 10000000000');
   return bytes;
 }
-export function nodeAdapter({ baseUrl = '', timeoutMs = 60000, concurrency = 1, roomManager, maxBytes = 100000000 } = {}) {
+export function nodeAdapter({ baseUrl = '', timeoutMs = 60000, concurrency = 1, roomManager, maxBytes = 100000000, guzheng } = {}) {
   const artifacts = new Map(), active = new Set(); let diskBytes = 0, rendering = 0, timbreBusy = 0, closed = false;
+  // The private host supplies this context out of band. HTTP, stdio and score data cannot set it.
+  const privateHost = guzheng && Object.freeze({ ...guzheng });
   const purge = async () => {
     for (const [id, a] of artifacts) if (a.expiresAt < Date.now()) artifacts.delete(id);
     diskBytes = 0;
@@ -35,6 +39,10 @@ export function nodeAdapter({ baseUrl = '', timeoutMs = 60000, concurrency = 1, 
   };
   const cleanupTimer = setInterval(() => { purge().catch(()=>{}); }, 60000); cleanupTimer.unref();
   const resolve = async id => { await purge(); const a = artifacts.get(id); if (!a) fail('ARTIFACT_NOT_FOUND', 'Artifact is missing, expired or belongs to another process'); return a; };
+  const resolvePrivate = async (id, artifact) => {
+    await artifact.access.check(id, privateHost.ownerHash);
+    return artifact.info;
+  };
   const runWorkerTask = async (workerData, ctx = {}, taskTimeoutMs = timeoutMs, taskLabel = 'Render') => {
     if (closed) fail('SHUTTING_DOWN', 'Renderer closed');
     const signal = ctx?.signal;
@@ -76,15 +84,39 @@ export function nodeAdapter({ baseUrl = '', timeoutMs = 60000, concurrency = 1, 
       return runTimbreWorker({ mode: 'calibrate', patch, options }, ctx, 'Timbre calibration');
     },
     async render(project, options, ctx = {}) {
-      validateProject(project); const plan = renderPlan(project, options); await purge();
+      validateProject(project);
+      const modern = usesGuzheng(project);
+      if (modern && !privateHost) throw guzhengDenied();
+      if (modern) {
+        project = structuredClone(project);
+        options = { ...options };
+      }
+      const plan = renderPlan(project, options); await purge();
       if (closed) fail('SHUTTING_DOWN', 'Renderer closed');
       if (rendering + timbreBusy >= concurrency) fail('RENDER_BUSY', 'Renderer concurrency limit reached; retry after the current job');
       const projectBytes = Buffer.byteLength(JSON.stringify({ project, options }));
-      if (diskBytes + plan.bytes + projectBytes + 10000 > maxBytes) fail('STORAGE_LIMIT', 'Artifact budget reached (' + Math.round(maxBytes / 1e6) + ' MB per hour); wait for one-hour expiration or raise AURORA_ARTIFACT_BUDGET_BYTES');
+      const privateBytes = [...artifacts.values()].reduce((sum, entry) => sum + (entry.preview?.byteLength ?? 0), 0);
+      if (diskBytes + privateBytes + plan.bytes + projectBytes + 10000 > maxBytes) fail('STORAGE_LIMIT', 'Artifact budget reached (' + Math.round(maxBytes / 1e6) + ' MB per hour); wait for one-hour expiration or raise AURORA_ARTIFACT_BUDGET_BYTES');
       const signal = ctx.signal;
       if (signal?.aborted) fail('CANCELLED', 'Render cancelled');
       rendering++;
       try {
+      if (modern) {
+        const { ownerHash, directory, revalidate } = privateHost;
+        const id = randomUUID(), expiresAt = Date.now() + TTL;
+        const work = bindGuzhengWork(project, plan, { id, ownerHash, expiresAt });
+        const read = await privateDirectoryReader(directory, ROOT);
+        const access = privateGuzhengAccess(work, { read, revalidate });
+        const guzhengAttacks = await access.load(id, ownerHash);
+        const result = await runWorkerTask({ mode: 'render', project, options, guzhengAttacks }, ctx, timeoutMs, 'Render');
+        const preview = Buffer.from(result.wav);
+        const info = Object.freeze({ id, status: 'artifact-ready', bytes: preview.byteLength,
+          hash: createHash('sha256').update(preview).digest('hex'), expiresAt, metrics: result.metrics });
+        await access.check(id, ownerHash);
+        if (signal?.aborted || closed) fail('CANCELLED', 'Render cancelled');
+        artifacts.set(id, { access, info, preview, expiresAt });
+        return info;
+      }
       const result = await runWorkerTask({ mode: 'render', project, options }, ctx, timeoutMs, 'Render');
       const id = randomUUID(), bytes = Buffer.from(result.wav), hash = createHash('sha256').update(bytes).digest('hex');
       await fs.mkdir(OUT, { recursive: true });
@@ -98,8 +130,24 @@ export function nodeAdapter({ baseUrl = '', timeoutMs = 60000, concurrency = 1, 
       artifacts.set(id, a); return a;
       } finally { rendering--; }
     },
-    async result(id) { return resolve(id); },
-    async readArtifact(id, extension) { const a = await resolve(id); return { bytes: await fs.readFile(extension === 'wav' ? a.wavPath : a.projectPath), mimeType: extension === 'wav' ? 'audio/wav' : 'application/json' }; },
+    async result(id) {
+      const a = await resolve(id);
+      return a.access ? resolvePrivate(id, a) : a;
+    },
+    async readArtifact(id, extension) {
+      const a = await resolve(id);
+      if (a.access) throw guzhengDenied();
+      return { bytes: await fs.readFile(extension === 'wav' ? a.wavPath : a.projectPath), mimeType: extension === 'wav' ? 'audio/wav' : 'application/json' };
+    },
+    ...(privateHost ? {
+      renderGuzheng: (...args) => adapters.render(...args),
+      async readGuzhengPreview(id) {
+        const a = await resolve(id);
+        if (!a.access) throw guzhengDenied();
+        await resolvePrivate(id, a);
+        return Buffer.from(a.preview);
+      },
+    } : {}),
     registerResources(server) {
       server.registerResource('rendered-audio', new ResourceTemplate('aurora://artifacts/{id}/{format}', { list: undefined }), { description: 'Rendered WAV or project JSON; process-owned, expires in one hour.' }, async (uri, variables) => {
         const id = String(variables.id), format = String(variables.format);
@@ -109,7 +157,11 @@ export function nodeAdapter({ baseUrl = '', timeoutMs = 60000, concurrency = 1, 
       });
     },
     ...(roomManager ? { browserCommand: a => roomManager.command(a) } : {}),
-    async close() { closed = true; clearInterval(cleanupTimer); await Promise.all([...active].map(w => w.terminate())); active.clear(); },
+    async close() {
+      closed = true; clearInterval(cleanupTimer);
+      await Promise.all([...active].map(w => w.terminate())); active.clear();
+      artifacts.clear();
+    },
   };
   return adapters;
 }
