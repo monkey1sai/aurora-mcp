@@ -8,6 +8,8 @@ import * as TE from '../src/creation/timbre-engine.js';
 import { GUZHENG_21, sameGuzhengValue, validateAuthoredGuzhengEvents, withGuzhengEventIds } from '../src/creation/guzheng/contract/score.js';
 import { inspectTimbreStatic } from '../src/creation/timbre-analysis.js';
 import { renderPlan } from '../src/creation/render.js';
+import { GUZHENG_21_TUNING } from '../src/creation/guzheng/contract/score.js';
+import { ARPEGGIO_STEP } from '../src/creation/guzheng/performance/buyer-score.js';
 const obj = fields => z.object(fields).strict();
 const reply = (status, data) => ({ content: [{ type: 'text', text: JSON.stringify({ status, data }) }], structuredContent: { status, data } });
 const wrapProject = p => ({ project: p });
@@ -116,14 +118,14 @@ function requireGuzhengScore(project) {
 export function createGuzhengServer(adapters = {}) {
   const server = new McpServer({ name: 'guzheng-mcp', version: P.VERSION }, {
     capabilities: { tools: {} },
-    instructions: 'Create, compose, arrange, resize, validate and render guzheng-21 works. Retain the returned workId and project together for the next work operation.',
+    instructions: 'Start with get_capabilities. Save workId. Use compose_music for notes and validate_project with readScore:true to recover the current project.',
   });
   const register = toolRegistrar(server);
   const works = adapters.guzhengWorks;
   const hasWorkMethod = name => typeof works?.[name] === 'function';
   const canRender = () => hasWorkMethod('current') && typeof adapters.renderGuzheng === 'function';
   const callWork = (name, input, ctx) => {
-    requireGuzhengScore(input.project);
+    if (input.project !== undefined) requireGuzhengScore(input.project);
     if (!hasWorkMethod(name)) P.fail('GUZHENG_WORKS_UNAVAILABLE', 'The guzheng work service is unavailable');
     return works[name](input, ctx);
   };
@@ -133,7 +135,51 @@ export function createGuzhengServer(adapters = {}) {
     return work;
   };
 
-  register('get_capabilities', 'Inspect the guzheng instrument and available work and rendering adapters.', obj({}), () => ({
+  // Keep the shared Aurora schemas untouched. Only the dedicated tools advertise
+  // opaque snapshots and a guzheng-specific description of optional patch values.
+  const describeAs = (source, schema) => {
+    const clone = source.clone(source.def);
+    clone._zod.toJSONSchema = () => structuredClone(schema);
+    return clone;
+  };
+  const project = describeAs(S.ProjectFull, { type: 'object', description: 'Unmodified project from create_project, compose_music, resize_project or validate_project.' });
+  const create = S.GuzhengCreate.extend({ patch: S.Patch.extend({
+    params: describeAs(S.PatchParams, { type: 'object', description: 'Optional synth parameters. Omit patch when writing guzheng.' }),
+  }).optional() });
+  const read = S.GuzhengWorkRead.extend({ project });
+  const note = S.GuzhengSceneNotes.element.shape;
+  const techniques = Object.fromEntries(Object.entries(note.guzheng.unwrap().shape)
+    .map(([key, field]) => [key, field.unwrap().shape.value.nullable().optional()]));
+  const edit = obj({ id: note.id, note: note.note.optional(), beat: note.beat.optional(),
+    dur: note.dur.optional(), vel: note.vel.optional(), techniques: obj(techniques).optional() });
+  const noteSchema = z.toJSONSchema(edit);
+  // Validate after merging with the stored note so errors can name the event
+  // and duration-dependent bounds. No client-supplied provenance is accepted.
+  const notes = z.array(describeAs(z.unknown(), noteSchema)).min(1).max(P.LIMITS.events);
+  const compose = obj({ ...S.GuzhengWorkCompose.shape, project: project.optional(),
+    notes: notes.optional(), restoreScore: z.literal(true).optional() })
+    .refine(a => [a.notes, a.restoreScore, a.scene, a.performance].filter(x => x !== undefined).length === 1 &&
+      (a.notes !== undefined || a.project !== undefined) &&
+      (!(a.notes || a.restoreScore) || a.expectedRevision !== undefined),
+    'Choose notes, restoreScore, scene or performance. Supply expectedRevision for notes and restoreScore, and project except for notes.');
+  const writing = {
+    create: { tool: 'create_project', arguments: { axes: { rhythm: { bpm: 60, bars: 8 } } } },
+    write: { tool: 'compose_music', arguments: { workId: '<workId>', expectedRevision: 0,
+      notes: [{ id: 'n1', note: 62, beat: 0, dur: 1, vel: 0.7, techniques: { string: 11, tremolo: { rateHz: 8 } } }] } },
+    read: { tool: 'validate_project', arguments: { workId: '<workId>', readScore: true } },
+    validate: 'validate_project and render_audio take {workId,project,options:{sampleRate,bitDepth,tailSeconds}}. Use the latest unchanged project. Fetch get_render_result with {id}, then GET downloadUrl with the same Authorization header.',
+    legacy: 'GUZHENG_ORIGINAL_REQUIRED: older works stored only a digest. Call compose_music with workId, restoreScore:true, expectedRevision and the exact original project once. Without it recovery is impossible.',
+    edit: 'Use project.revision as expectedRevision. New id requires note (MIDI integer), beat (zero-based), dur (beats), vel. beat + dur must fit project.lengthBeats. Existing id updates only supplied fields. null removes a technique. One atomic revision per batch. Read project.tracks[0].events, type on, guzheng entries {value,source:user,protected:true}.',
+    stringsHighToLow: GUZHENG_21_TUNING,
+    units: 'beat, dur and offsetBeats use quarter notes. vel is velocity 0.01..1. string is 1-based. hand plucks. damp stops the string. pluck:none is silent. voice labels melody/accompaniment. Use bend for 按滑, vibrato for 揉弦, tremolo for 搖指, glissando for 刮奏, arpeggio for 琶音 and harmonic for 泛音.',
+    limits: 'Batch 1..8192 distinct ids. Up to 8192 total events. Rejected notes leave the score unchanged. A write costs one request, no render. Quotas reset at UTC midnight. Include tailSeconds (default 2, loop 0) in renderLimits. Stereo PCM 16 or 24 bit.',
+    pitch: 'Strings 1..21. Ordinary MIDI 38..89. Press with left hand, pluck with right. Include string for bends and vibrato. Relative to open string, note plus bend cents ± vibrato depth must stay within 0..300 cents. All offsetBeats within 0..dur. Bend offsets strictly increase. Harmonic note = round(open MIDI + 12 log2(partial)), no bend or vibrato.',
+    gestures: 'Glissando ascending goes to a smaller string number, descending to a larger one. Allow >=18 ms per string including endpoints. No tremolo or harmonic with glissando. Arpeggio: use the same beat and group, distinct order from 0. Delay = order × ' + ARPEGGIO_STEP + ' beats. Leave room for dur after delay.',
+    noteSchema,
+  };
+  register('get_capabilities', 'Inspect writing examples, noteSchema, technique ranges, tuning, buyer quotas and render limits including tail.', obj({}), () => ({
+    ...(hasWorkMethod('writeNotes') ? { writing } : {}),
+    ...(adapters.buyerLimits ? { buyerLimits: adapters.buyerLimits } : {}),
     version: P.VERSION, axes: P.AXES, limits: P.LIMITS,
     render: canRender() ? adapters.renderMode || 'host' : 'unavailable',
     // A host that renders within tighter bounds than the project limits says so here.
@@ -144,12 +190,14 @@ export function createGuzhengServer(adapters = {}) {
       render: canRender(),
     },
   }));
-  register('create_project', 'Create an empty guzheng-21 work and return its workId and score.', S.GuzhengCreate,
+  register('create_project', 'Create an empty guzheng-21 work and return its workId and score.', create,
     (input, ctx) => callWork('create', { project: P.createProject({ ...input, instrument: GUZHENG_21 }) }, ctx), false);
-  register('resize_project', 'Set the length in beats of the current guzheng work.', S.GuzhengWorkResize,
+  register('resize_project', 'Set the length in beats of the current guzheng work.', S.GuzhengWorkResize.extend({ project }),
     (input, ctx) => callWork('resize', input, ctx), false);
-  register('compose_music', 'Compose a scene or arrange a scope of the current work. For note intent, repeat the note scope’s trackIndex and eventId in the intent.', S.GuzhengWorkCompose,
-    ({ scene, performance, ...work }, ctx) => {
+  register('compose_music', 'Write or patch notes by id with workId and expectedRevision. See get_capabilities.writing for technique constraints and legacy restoreScore. Alternatively send project with scene or performance. For note intent repeat trackIndex and eventId in scope and intent.', compose,
+    ({ scene, performance, notes, restoreScore, ...work }, ctx) => {
+      if (notes) return callWork('writeNotes', { ...work, notes }, ctx);
+      if (restoreScore) return callWork('restoreScore', work, ctx);
       if (!performance) return callWork('compose', { ...work, scene }, ctx);
       const { scope, intent } = performance;
       if (intent?.kind === 'note') {
@@ -163,12 +211,16 @@ export function createGuzhengServer(adapters = {}) {
       }
       return callWork('arrange', { ...work, scope, intent }, ctx);
     }, false);
-  register('validate_project', 'Check the current guzheng score and planned render budget.', S.GuzhengWorkRead,
-    async ({ options, ...input }, ctx) => {
+  register('validate_project', 'Read the current score with {workId,readScore:true}. For solver conflicts and render limits including tail, send {workId,project,options}.', read.extend({
+    project: project.optional(), readScore: z.literal(true).optional(),
+  }).refine(a => a.readScore ? !a.project && !a.options : !!a.project, 'Supply project or readScore:true without options.'),
+    async ({ options, readScore, ...input }, ctx) => {
+      if (readScore) return callWork('readScore', input, ctx);
       const work = await readWork(input, ctx);
+      if (adapters.validateGuzheng) return { ...work, ...adapters.validateGuzheng(work.project, options) };
       return { ...work, plan: renderPlan(work.project, options) };
     });
-  register('render_audio', 'Render a checked current work with the guzheng-21 renderer.', S.GuzhengWorkRead,
+  register('render_audio', 'Render stereo WAV. Check get_capabilities.renderLimits including tail and buyerLimits for daily quota and retention. Download with the same key.', read,
     async ({ options, ...input }, ctx) => {
       const { project } = await readWork(input, ctx);
       renderPlan(project, options);

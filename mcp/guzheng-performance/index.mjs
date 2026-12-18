@@ -4,6 +4,7 @@ import { GUZHENG_FIELDS, guzhengKeys, sameGuzhengValue, validateAuthoredGuzhengE
 import { applyGuzhengPerformance, guzhengPerformancePlan } from '../../src/creation/guzheng/contract/performance.js';
 import { solveGuzheng } from '../../src/creation/guzheng/performance/solver.js';
 import { composeGuzhengScene } from '../../src/creation/guzheng/performance/compose.js';
+import { spreadChords, writeBuyerNotes } from '../../src/creation/guzheng/performance/buyer-score.js';
 
 export { planGuzheng } from '../../src/creation/guzheng/performance/solver.js';
 export { composeGuzhengScene };
@@ -48,7 +49,7 @@ function successorFields(project, trusted, issued) {
 const workKey = workId => 'guzheng-work:' + workId;
 const unavailable = () => fail('GUZHENG_WORK_UNAVAILABLE', 'Guzheng work context is unavailable');
 const recordFor = (callerId, project, fields) =>
-  ({ callerId, revision: project.revision, digest: digest(project), fields });
+  ({ callerId, revision: project.revision, digest: digest(project), fields, project });
 
 /**
  * The host resolves the authenticated caller in the applicable product and
@@ -67,18 +68,23 @@ export function createGuzhengWorkService({ storage, resolveCaller } = {}) {
     return callerId;
   }
 
-  async function onCurrent({ workId, project, expectedRevision }, ctx, operate) {
-    const snapshot = validateProject(copy(project));
-    const fingerprint = digest(snapshot);
+  async function onCurrent({ workId, project, expectedRevision }, ctx, operate, allowStored = false) {
+    const supplied = allowStored && project === undefined ? null : validateProject(copy(project));
+    const fingerprint = supplied && digest(supplied);
     const callerId = await caller(ctx);
     const key = workKey(workId);
     return storage.transaction(async tx => {
       const record = await tx.get(key);
       if (!record || record.callerId !== callerId) unavailable();
       if ((expectedRevision !== undefined && expectedRevision !== record.revision) ||
-          snapshot.revision !== record.revision || fingerprint !== record.digest) {
+          (supplied && (supplied.revision !== record.revision || fingerprint !== record.digest))) {
         fail('REVISION_CONFLICT', 'Guzheng work has a different current score');
       }
+      if (!record.project && !supplied) {
+        fail('GUZHENG_ORIGINAL_REQUIRED', 'Legacy work: use compose_music with restoreScore:true, original project, workId and expectedRevision');
+      }
+      const snapshot = record.project ?? supplied;
+      if (record.project && (snapshot.revision !== record.revision || digest(snapshot) !== record.digest)) unavailable();
       const trusted = new Map(record.fields);
       const { result, fields } = await operate(snapshot, trusted, tx, record);
       if (fields !== undefined) {
@@ -93,6 +99,25 @@ export function createGuzhengWorkService({ storage, resolveCaller } = {}) {
   }
 
   return Object.freeze({
+    readScore(request, ctx) {
+      return onCurrent(request, ctx, project => ({ result: { project } }), true);
+    },
+    restoreScore(request, ctx) {
+      const { workId, expectedRevision } = request;
+      if (!Number.isInteger(expectedRevision)) fail('INVALID_ARGUMENT', 'Supply expectedRevision');
+      return onCurrent(request, ctx, async (project, _, tx, record) => {
+        if (!record.project) await tx.put(workKey(workId), { ...record, project });
+        return { result: { project } };
+      });
+    },
+    writeNotes({ notes, ...request }, ctx) {
+      if (!Number.isInteger(request.expectedRevision)) fail('INVALID_ARGUMENT', 'Supply expectedRevision');
+      const changes = copy(notes);
+      return onCurrent(request, ctx, (snapshot, trusted) => {
+        const project = writeBuyerNotes(snapshot, changes);
+        return { result: { project }, fields: successorFields(project, trusted) };
+      }, true);
+    },
     async create({ project }, ctx) {
       const snapshot = validateProject(copy(project));
       const main = snapshot.tracks[0];
@@ -150,8 +175,21 @@ export function createGuzhengWorkService({ storage, resolveCaller } = {}) {
       const selectedIntent = intent === undefined ? undefined : copy(intent);
       return onCurrent(request, ctx, (snapshot, trusted) => {
         const verify = evidence => verifyField(trusted, evidence);
+        const playback = spreadChords(snapshot);
+        function planGuzheng(plan) {
+          if (playback === snapshot) return solveGuzheng(plan, selectedIntent, verify);
+          // Preserve selection and inference evidence at the written beat,
+          // but check both hands at the actual staggered attacks.
+          const timed = guzhengPerformancePlan(playback);
+          const written = new Map(plan.tracks.map(t => [t.trackIndex, new Map(t.events.map(e => [e.id, e]))]));
+          for (const track of timed.tracks) for (const event of track.events) {
+            event.selected = written.get(track.trackIndex).get(event.id).selected;
+          }
+          return solveGuzheng({ ...timed, scope: plan.scope }, selectedIntent, evidence =>
+            verify({ ...evidence, beat: written.get(evidence.trackIndex).get(evidence.eventId).beat }));
+        }
         const result = applyGuzhengPerformance(snapshot, { scope: selectedScope }, {
-          planGuzheng: plan => solveGuzheng(plan, selectedIntent, verify),
+          planGuzheng,
           verifyInferred: evidence => verify({ ...evidence, source: 'inferred', protected: false }),
         });
         if (result.status !== 'applied' || result.conflicts.length) return { result };
@@ -165,6 +203,7 @@ export function createGuzhengWorkService({ storage, resolveCaller } = {}) {
         bounded(lengthBeats, 0.05, 720, 'lengthBeats');
         if (lengthBeats === snapshot.lengthBeats) return { result: { project: snapshot } };
         const project = edited(snapshot, next => { next.lengthBeats = lengthBeats; });
+        spreadChords(project); // delayed chord attacks must still fit after a trim
         return { result: { project }, fields: successorFields(project, trusted) };
       });
     },

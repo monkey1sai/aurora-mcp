@@ -84,6 +84,63 @@ function host() {
   };
 }
 
+test('legacy digest requires exact recovery, then stores one snapshot and serializes competing note edits', async () => {
+  const h = host(), ctx = h.identity('owner'), other = h.identity('other');
+  const project = score([note('start', 0, 62)]);
+  const { workId } = h.authoredFixture(project, ctx);
+  const work = { workId, project, expectedRevision: project.revision };
+  await assert.rejects(h.service().readScore({ workId }, ctx), { code: 'GUZHENG_ORIGINAL_REQUIRED' });
+  await assert.rejects(h.service().restoreScore(work, other), { code: 'GUZHENG_WORK_UNAVAILABLE' });
+  await assert.rejects(h.service().restoreScore({ ...work, project: { ...project, title: 'edited' } }, ctx), { code: 'REVISION_CONFLICT' });
+  assert.equal(h.attempts(), 0);
+  const mutable = { ...work };
+  const restoring = h.service().restoreScore(mutable, ctx);
+  mutable.workId = randomUUID();
+  await restoring;
+  await h.service().restoreScore(work, ctx);
+  assert.deepEqual(await h.service().readScore({ workId }, ctx), { workId, project });
+  assert.equal(h.writes(), 1);
+  const edit = { workId, expectedRevision: project.revision, notes: [{ id: 'start', vel: 0.4 }] };
+  const pair = await Promise.allSettled([h.service().writeNotes(edit, ctx), h.service().writeNotes(edit, ctx)]);
+  assert.equal(pair[0].value.project.revision, project.revision + 1);
+  assert.equal(pair[1].reason.code, 'REVISION_CONFLICT');
+  assert.equal(h.writes(), 2);
+  assert.deepEqual(await h.service().readScore({ workId }, ctx), pair[0].value);
+});
+
+test('note batches reject invalid provenance, duplicate ids, impossible gestures and stale snapshots before put', async () => {
+  const h = host(), ctx = h.identity('owner'), service = h.service();
+  const work = await service.create({ project: empty() }, ctx);
+  const write = (notes, extra = {}) => service.writeNotes({ workId: work.workId, expectedRevision: 0, notes, ...extra }, ctx);
+  const first = { id: 'a', note: 62, beat: 0, dur: 1, vel: 0.7, techniques: { string: 11 } };
+  for (const [notes, code] of [
+    [[first, first], 'INVALID_ARGUMENT'],
+    [[{ ...first, techniques: { string: { value: 11, source: 'inferred', protected: false } } }], 'INVALID_ARGUMENT'],
+    [[first, { ...first, id: 'b' }], 'GUZHENG_UNPLAYABLE'],
+    [[{ ...first, techniques: { bend: { points: Array(33).fill({ offsetBeats: 0, cents: 0 }) } } }], 'INVALID_ARGUMENT'],
+  ]) await assert.rejects(write(notes), { code });
+  await assert.rejects(write([first], { project: { ...work.project, title: 'edited' } }), { code: 'REVISION_CONFLICT' });
+  assert.equal(h.attempts(), 1);
+  const result = await write([first]);
+  assert.equal(result.project.revision, 1);
+  assert.equal(h.writes(), 2);
+});
+
+test('buyer arpeggios keep written beats for edits and use staggered attacks for finger recovery and trimming', async () => {
+  const h = host(), ctx = h.identity('owner'), service = h.service();
+  const { workId } = await service.create({ project: empty() }, ctx);
+  const notes = [62, 64].map((pitch, order) => ({
+    id: 'arc' + order, beat: 0, note: pitch, dur: 1, vel: 0.6,
+    techniques: { string: 11 - order, hand: 'right', rightFinger: 'thumb', arpeggio: { group: 'a', order } },
+  }));
+  const work = await service.writeNotes({ workId, expectedRevision: 0, notes }, ctx);
+  const result = await service.arrange({ ...work, scope: noteScope('arc1') }, ctx);
+  assert.deepEqual(result.conflicts, []);
+  assert.deepEqual(result.project.tracks[0].events.map(e => e.beat), [0, 0]);
+  await assert.rejects(service.resize({ ...result, lengthBeats: 1 }, ctx), /arc1.arpeggio.order/);
+  assert.deepEqual((await service.readScore({ workId }, ctx)).project, result.project);
+});
+
 test('scene produces seeded, scene-dependent editable notes within beat and voice budgets', () => {
   const project = empty();
   const scene = '雨後留白，月下古箏';
