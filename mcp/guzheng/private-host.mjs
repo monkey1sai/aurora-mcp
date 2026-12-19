@@ -10,8 +10,8 @@ import { guzhengDenied, sha256, usesGuzheng } from './samples.mjs';
 
 // Body aggregation plus SHA-256 must fit the Worker memory budget.
 export const CLOUD_BYTES = 32000000;
-// Rendering holds about 16 bytes of float audio per frame plus the finished WAV in one 128 MB isolate,
-// which other render jobs may share. DEFAULT_FRAMES (60 s at 48 kHz) keeps one render near half of that
+// Rendering holds about 8 bytes of float audio per frame for a solo piece and 16 for a mix in one 128 MB isolate,
+// which other render jobs may share. DEFAULT_FRAMES (60 s at 48 kHz) keeps one render well below that
 // and is what applies unless GUZHENG_MAX_RENDER_FRAMES is a whole number of frames from 1 to CLOUD_FRAMES.
 // CLOUD_FRAMES (112 s at 48 kHz) is the largest size exercised locally and can never be exceeded.
 // A missing or unusable setting therefore gives the cautious limit, never the ceiling.
@@ -58,10 +58,19 @@ export async function boundedBody(request, maximum) {
   const bytes = new Uint8Array(size); let offset = 0; for (const part of parts) { bytes.set(part, offset); offset += part.length; } return bytes;
 }
 
-// peek asks whether a render of this size would fit today without reserving it.
-export async function budget(env, bytes, { peek = false } = {}) {
-  const response = await env.BUDGET.get(env.BUDGET.idFromName('daily')).fetch('https://budget/allow', { method:'POST', body:JSON.stringify(bytes === undefined ? {} : peek ? {bytes, peek: true} : {bytes}) });
+export async function budget(env, bytes) {
+  const response = await env.BUDGET.get(env.BUDGET.idFromName('daily')).fetch('https://budget/allow', { method:'POST', body:JSON.stringify(bytes === undefined ? {} : {bytes}) });
   return response.ok;
+}
+
+const creditCall = (env, body) => env.BUDGET.get(env.BUDGET.idFromName('daily')).fetch('https://budget/guzheng-credit', { method: 'POST', body: JSON.stringify(body) });
+
+// For `wrangler tail`: why a render stopped. The text comes from the platform, so anything shaped like a key,
+// hash, job or work ID, address or email is removed, and no score, order or buyer detail is ever added.
+export function reportRenderFailure(failure, details) {
+  const reason = String(failure?.message ?? failure).replace(/https?:\/\/\S+|\S+@\S+|aur_[\w-]+|[a-f0-9]{8}-[a-f0-9-]{27}|[\w-]{32,}/gi, '[removed]').slice(0, 300);
+  const flags = Object.fromEntries(['retryable', 'overloaded', 'remote', 'durableObjectReset'].filter(flag => typeof failure?.[flag] === 'boolean').map(flag => [flag, failure[flag]]));
+  console.error('guzheng render stopped ' + JSON.stringify({ ...details, name: String(failure?.name ?? 'unknown').slice(0, 40), reason, ...flags }));
 }
 
 export function cloudPlan(project, options) { const plan = renderPlan(project, options); if (plan.bytes > CLOUD_BYTES) throw new Error('CLOUD_OUTPUT_LIMIT: choose 24000 Hz, 16-bit or a shorter project; cloud upload limit is 32 MB'); return plan; }
@@ -155,6 +164,18 @@ function requestAdapters(env, scope, ownerHash) {
     if (plan.frames > limits.frames) throw coded('RESOURCE_LIMIT', `RESOURCE_LIMIT: ${plan.seconds.toFixed(1)} s at ${plan.sampleRate} Hz is too long to render here. Longest render including tail: ${lengths}. Lower sampleRate or shorten the piece`);
     return plan;
   }
+  const jobStatus = id => privateJobCall(env, scope, id, ownerHash, privateRoutes.status);
+  // Refusals are thrown with their code. An error without one means the job stopped.
+  async function createJob(id, project, options) {
+    const response = await privateJobCall(env, scope, id, ownerHash, privateRoutes.create, JSON.stringify({ id, project, options }));
+    if (response.status === 500) throw new Error('the job object reported a platform failure');
+    if (response.status === 422) {
+      const failure = await response.json().catch(() => null);
+      if (RENDER_FAILURES.includes(failure?.error)) throw coded(failure.error, String(failure.message || failure.error).slice(0, 300));
+    }
+    if (!response.ok) throw guzhengDenied();
+    return response.json();
+  }
   return {
     buyerLimits: { dailyRenders: BUYER_DAILY_JOBS, dailyRequests: BUYER_DAILY_REQUESTS, retentionSeconds: 3600 },
     validateGuzheng(project, options, groups) {
@@ -177,31 +198,49 @@ function requestAdapters(env, scope, ownerHash) {
       if (!voiceBudget.fits) throw coded(voiceBudget.code, voiceBudget.message);
       if (!await revalidateGuzheng(env, ownerHash).catch(() => false)) throw guzhengDenied();
       // The shared daily budget is looked at first, so a full site does not cost this key one of its renders.
-      if (!await budget(env, plan.bytes, { peek: true })) throw full();
-      const reserved = await keyCall(env, '/reserve-job', ownerHash);
-      if (reserved.status === 429) throw coded('KEY_DAILY_JOBS', 'KEY_DAILY_JOBS: daily render quota for this key reached; retry tomorrow UTC');
-      if (!reserved.ok) throw guzhengDenied();
-      // Only another render taking the last place between the look and this reservation can fail here.
-      if (!await budget(env, plan.bytes)) throw full();
-      const id = crypto.randomUUID();
-      let response;
-      try {
-        response = await privateJobCall(env, scope, id, ownerHash, privateRoutes.create, JSON.stringify({ id, project, options }));
-      } catch (failure) {
-        if (failure?.code === 'GUZHENG_ACCESS_DENIED') throw failure;
-        // The job object stopped before answering (for example it ran out of memory). Access was already granted.
-        throw coded('GUZHENG_RENDER_INTERRUPTED', `GUZHENG_RENDER_INTERRUPTED: the server stopped before this render finished and it used one daily render. Try a lower sampleRate or a shorter piece (longest render including tail: ${lengths})`);
+      // When an interrupted render left this key a place today, the same look uses it and reserves the site budget.
+      // peek keeps a budget object of the previous release from reserving anything while a deployment rolls out.
+      const day = new Date().toISOString().slice(0, 10);
+      const look = await creditCall(env, { ownerHash, bytes: plan.bytes, peek: true });
+      if (!look.ok) throw full();
+      if ((await look.json()).status !== 'credit-used') {
+        const reserved = await keyCall(env, '/reserve-job', ownerHash);
+        if (reserved.status === 429) throw coded('KEY_DAILY_JOBS', 'KEY_DAILY_JOBS: daily render quota for this key reached; retry tomorrow UTC');
+        if (!reserved.ok) throw guzhengDenied();
+        // Only another render taking the last place between the look and this reservation can fail here.
+        if (!await budget(env, plan.bytes)) throw full();
       }
-      if (response.status === 422) {
-        const failure = await response.json().catch(() => null);
-        if (RENDER_FAILURES.includes(failure?.error)) throw coded(failure.error, String(failure.message || failure.error).slice(0, 300));
+      const finished = info => ({ ...info, ...delivery(info.id), resultTool: 'get_render_result' });
+      const ids = [];
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        // The same key is checked again before a second job is started. Both attempts use one reservation.
+        if (attempt > 1 && !await revalidateGuzheng(env, ownerHash).catch(() => false)) throw guzhengDenied();
+        const id = crypto.randomUUID(), started = Date.now();
+        ids.push(id);
+        try {
+          return finished(await createJob(id, project, options));
+        } catch (failure) {
+          if (failure?.code === 'GUZHENG_ACCESS_DENIED' || RENDER_FAILURES.includes(failure?.code)) throw failure;
+          // The job object stopped before answering (for example it ran out of memory). Access was already granted.
+          reportRenderFailure(failure, { stage: 'host', attempt, waitedMs: Date.now() - started,
+            sampleRate: plan.sampleRate, bitDepth: plan.bitDepth, frames: plan.frames, voicing: plan.voicing });
+        }
+        // Only the answer may have been lost: audio that is already stored is handed over instead of made again.
+        for (const earlier of ids) {
+          const stored = await jobStatus(earlier).catch(() => null);
+          if (stored?.ok) return finished(await stored.json());
+        }
       }
-      if (!response.ok) throw guzhengDenied();
-      return { ...await response.json(), ...delivery(id), resultTool: 'get_render_result' };
+      // No audio and no job ID reached the buyer. Say it is free only when that was recorded.
+      const credit = await creditCall(env, { ownerHash, grant: true, day }).then(response => response.json()).catch(failure => {
+        reportRenderFailure(failure, { stage: 'credit' });
+      });
+      const cost = credit?.status === 'credited' ? 'It does not count toward your daily renders: your next render before 00:00 UTC is free' : 'It used one daily render';
+      throw coded('GUZHENG_RENDER_INTERRUPTED', `GUZHENG_RENDER_INTERRUPTED: the server stopped twice before this render finished, and no audio was made. ${cost}. Try again later, or use a lower sampleRate or a shorter piece (longest render including tail: ${lengths})`);
     },
     async result(id) {
       if (typeof id !== 'string' || !workId.test(id)) throw coded('INVALID_ARGUMENT', 'Invalid job ID');
-      const response = await privateJobCall(env, scope, id, ownerHash, privateRoutes.status);
+      const response = await jobStatus(id);
       if (response.status === 404) throw coded('JOB_EXPIRED_OR_MISSING', 'JOB_EXPIRED_OR_MISSING');
       if (!response.ok) throw guzhengDenied();
       return { ...await response.json(), ...delivery(id) };

@@ -67,12 +67,13 @@ function renderLegacy(project, plan) {
   return { L, R, lastActive };
 }
 
-function renderWithGuzheng(project, plan, renderGuzhengTrack) {
+function renderWithGuzheng(project, plan, renderGuzhengTrack, soloInPlace) {
   if (typeof renderGuzhengTrack !== 'function') fail('GUZHENG_RENDER_UNAVAILABLE', 'The guzheng-21 sample renderer is not installed');
   const { tracks, seed, bpm, lengthBeats } = guzhengPerformancePlan(project);
   const legacyTracks = project.tracks.filter(t => !t.instrument);
   // A solo natural recording can be scaled in place, saving two full channels.
-  const inPlace = plan.voicing === 'natural' && project.tracks.length === 1 && !project.tracks[0].mute;
+  // A classic one gives the same samples that way, but only a host that asks for it changes path.
+  const inPlace = (plan.voicing === 'natural' || soloInPlace === true) && project.tracks.length === 1 && !project.tracks[0].mute;
   const mix = legacyTracks.length ? renderLegacy({ ...project, tracks: legacyTracks }, plan)
     : { L: inPlace ? null : new Float32Array(plan.frames), R: inPlace ? null : new Float32Array(plan.frames), lastActive: 0 };
   for (const trackPlan of tracks) {
@@ -103,10 +104,10 @@ function renderWithGuzheng(project, plan, renderGuzhengTrack) {
  * A host loads the sample backend before rendering and passes a synchronous renderGuzhengTrack callback.
  * It returns dry, unscaled { L, R, lastActive? }; provider data stays in the host's closure.
  */
-export function renderProject(project, options = {}, { renderGuzhengTrack, naturalWindow } = {}) {
+export function renderProject(project, options = {}, { renderGuzhengTrack, naturalWindow, soloInPlace } = {}) {
   const plan = renderPlan(project, options), sr = plan.sampleRate, started = performance.now();
   const modern = project.tracks.some(t => t.instrument);
-  let { L, R, lastActive } = modern ? renderWithGuzheng(project, plan, renderGuzhengTrack) : renderLegacy(project, plan);
+  let { L, R, lastActive } = modern ? renderWithGuzheng(project, plan, renderGuzhengTrack, soloInPlace) : renderLegacy(project, plan);
   if (plan.voicing === 'natural') {
     // Match a 24-bit dry WAV round trip without retaining an intermediate
     // WAV. Render the whole score before cropping, with no room pre-roll.

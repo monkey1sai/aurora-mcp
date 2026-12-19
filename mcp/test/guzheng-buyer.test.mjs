@@ -475,7 +475,7 @@ test('a full site budget does not cost the key a render, and a key at its limit 
   assert.equal((await budget({ bytes: 5000, peek: 'yes' })).status, 200); assert.equal((await siteCounter(env)).jobs, 9);
 }));
 
-test('a render job that stops before answering is reported as interrupted, not as a denial', () => withMail(async sent => {
+test('a render job that keeps stopping is reported as interrupted, not as a denial', () => withMail(async sent => {
   const env = makeEnv(), key = await buy(env, sent, 'order-interrupted');
   const created = await call(env, key, 'create_project', { axes: { rhythm: { bpm: 120, bars: 1 } } });
   const { workId } = created.data;
@@ -484,7 +484,8 @@ test('a render job that stops before answering is reported as interrupted, not a
   env.JOBS = { idFromName: jobs.idFromName, get: () => ({ fetch: async () => { throw new Error('Durable Object exceeded its memory limit and was reset'); } }) };
   const interrupted = await call(env, key, 'render_audio', { workId, project, options: { sampleRate: 16000, bitDepth: 16 } });
   assert.equal(interrupted.status, 'error'); assert.equal(interrupted.data.code, 'GUZHENG_RENDER_INTERRUPTED');
-  assert.match(interrupted.data.message, /used one daily render/); assert.ok(!interrupted.data.message.includes('memory limit'));
+  // Charged once for two attempts, and the next render today is free (guzheng-render-interrupt.test.mjs).
+  assert.match(interrupted.data.message, /does not count toward your daily renders/); assert.ok(!interrupted.data.message.includes('memory limit'));
   assert.equal(await rendersToday(env), 1);
   // A job object that answers with a refusal is still a denial.
   env.JOBS = { idFromName: jobs.idFromName, get: () => ({ fetch: async () => Response.json({ error: 'GUZHENG_ACCESS_DENIED' }, { status: 403 }) }) };
