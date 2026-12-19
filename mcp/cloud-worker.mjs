@@ -9,8 +9,10 @@ import { handleInboundEmail } from './licensing/inbound.mjs';
 import { handleWebhook, WEBHOOK_PATH, MAX_WEBHOOK_BYTES } from './licensing/webhook.mjs';
 import { bindGuzhengWork, guzhengDenied, privateGuzhengAccess, sha256, usesGuzheng } from './guzheng/samples.mjs';
 import { guzhengRenderer } from '../src/dsp/guzheng/instrument.js';
+import { digestChunks, wavChunks } from './guzheng/wav-chunks.mjs';
+import { BUYER_DAILY_JOBS } from './licensing/key-store.mjs';
 import { boundedBody, budget, CLOUD_BYTES, cloudPlan, keyCall, PRIVATE_OWNER, privateObjectScope, privateRoutes,
-  readPrivateJobRequest, RENDER_FAILURES, revalidateGuzheng, samePrivateScope } from './guzheng/private-host.mjs';
+  readPrivateJobRequest, RENDER_FAILURES, reportRenderFailure, revalidateGuzheng, samePrivateScope } from './guzheng/private-host.mjs';
 export { KeyStore } from './licensing/key-store.mjs';
 const UUID = /^[a-f0-9-]{36}$/;
 const CHUNK = 65536, DIGEST = 32, TTL = 3600000;
@@ -144,10 +146,10 @@ export class RenderJob {
       const kind = scope ? PRIVATE_HTTPS_JOB : PRIVATE_JOB;
       const work = bindGuzhengWork(project, plan, { id, ownerHash, expiresAt });
       const access = this.privateAccess(work, scope);
-      const attacks = await access.load(id, ownerHash);
+      let attacks = await access.load(id, ownerHash);
       let result;
       try {
-        result = renderProject(project, options, { renderGuzhengTrack: guzhengRenderer(attacks) });
+        result = renderProject(project, options, { renderGuzhengTrack: guzhengRenderer(attacks), ...(scope ? { soloInPlace: true } : {}) });
       } catch (failure) {
         // The buyer host has verified this caller, so a score the renderer cannot play is reported as such.
         if (scope && RENDER_FAILURES.includes(failure?.code)) {
@@ -155,26 +157,25 @@ export class RenderJob {
         }
         throw failure;
       }
-      const wav = encodePcmWav(result.L, result.R, result.plan.sampleRate, result.plan.bitDepth);
       const { metrics } = result;
-      // Release the float channels before the WAV is copied into storage: a long piece is near the isolate memory limit.
+      // A buyer job encodes one 64 KiB chunk at a time, first to hash it and again to store it, and never holds
+      // the whole WAV. Its download is streamed chunk by chunk, so each chunk also gets its own digest.
+      // The local route keeps one whole WAV and releases the float channels before it is copied into storage.
+      const buyerAudio = scope ? wavChunks(result, result.plan.sampleRate, result.plan.bitDepth, CHUNK) : undefined;
+      const wav = scope ? undefined : encodePcmWav(result.L, result.R, result.plan.sampleRate, result.plan.bitDepth);
       result = undefined;
+      if (scope) attacks = undefined;
+      const digests = scope ? await digestChunks(buyerAudio) : undefined, chunkDigests = digests?.each;
       const info = { id, status: 'artifact-ready', renderer: 'private-local', expiresAt,
-        bytes: wav.byteLength, sha256: await sha256(wav), metrics };
-      const audioChunks = Math.ceil(wav.byteLength / CHUNK);
-      // A buyer download is streamed one stored chunk at a time, so each chunk gets its own digest here.
-      // Hashing reads a view of the WAV; nothing below holds a second whole copy of it.
-      const chunkDigests = scope ? new Uint8Array(audioChunks * DIGEST) : undefined;
-      for (let index = 0; chunkDigests && index < audioChunks; index++) {
-        chunkDigests.set(new Uint8Array(await crypto.subtle.digest('SHA-256', wav.subarray(index * CHUNK, (index + 1) * CHUNK))), index * DIGEST);
-      }
+        bytes: scope ? buyerAudio.bytes : wav.byteLength, sha256: scope ? digests.sha256 : await sha256(wav), metrics };
+      const audioChunks = Math.ceil(info.bytes / CHUNK);
       await access.check(id, ownerHash);
       await this.state.storage.transaction(async tx => {
         if (await tx.get('job') || await tx.get(PRIVATE_CREATOR_BINDING)) throw guzhengDenied();
         for (let index = 0; index < audioChunks; index++) {
           const offset = index * CHUNK;
-          // Storage needs its own 64 KiB copy; it is released as soon as this put has taken it.
-          await tx.put('a' + index, wav.slice(offset, offset + CHUNK));
+          // Storage takes its own copy before this put resolves, so the buyer chunk buffer can be used again.
+          await tx.put('a' + index, scope ? buyerAudio.chunk(index) : wav.slice(offset, offset + CHUNK));
         }
         const recordedScope = scope ? { scope } : {};
         await tx.put(PRIVATE_CREATOR_BINDING, { id, ownerHash, sha256: info.sha256, ...(scope ? { scope, expiresAt } : {}) });
@@ -184,7 +185,12 @@ export class RenderJob {
       });
       await access.check(id, ownerHash);
       return json(info, 201);
-    } catch {
+    } catch (failure) {
+      // Every refusal here carries a code. Anything else in a buyer job is the platform failing, for example storage.
+      if (binding?.scope && typeof failure?.code !== 'string') {
+        reportRenderFailure(failure, { stage: 'job' });
+        return json({ error: 'GUZHENG_RENDER_INTERRUPTED' }, 500);
+      }
       return privateResponse();
     }
   }
@@ -366,6 +372,8 @@ export class AdmissionBudget {
   constructor(state) { this.state=state; }
   async fetch(request) {
     const input=await request.json(), day=new Date().toISOString().slice(0,10);
+    // Called by the guzheng buyer host only; Aurora always asks for /allow.
+    if(new URL(request.url).pathname==='/guzheng-credit')return this.guzhengCredit(input,day);
     if(input.bytes!==undefined && (!Number.isSafeInteger(input.bytes)||input.bytes<44||input.bytes>CLOUD_BYTES))return json({error:'INVALID_RESERVATION'},400);
     return this.state.storage.transaction(async tx=>{
       let counter=await tx.get('counter');if(counter?.day!==day)counter={day,requests:0,jobs:0,bytes:0};
@@ -375,6 +383,33 @@ export class AdmissionBudget {
         if(input.peek===true)return json({status:'available'});
         counter.jobs++;counter.bytes+=input.bytes;}
       await tx.put('counter',counter);return json({status:'reserved'});
+    });
+  }
+  // A buyer render that stopped twice without audio was already counted by the key store, which cannot take it back.
+  // The place it paid for is kept here instead, until it is used or the UTC day ends.
+  // grant records one, at most BUYER_DAILY_JOBS a day for each key. Otherwise this looks at the site budget like peek
+  // and, when the key has a place, uses it and reserves the site budget in the same transaction.
+  async guzhengCredit({ ownerHash, bytes, grant, day: paidOn }, day) {
+    if (typeof ownerHash !== 'string' || !/^[a-f0-9]{64}$/.test(ownerHash) ||
+        (grant !== true && (!Number.isSafeInteger(bytes) || bytes < 44 || bytes > CLOUD_BYTES))) return json({ error: 'INVALID_CREDIT' }, 400);
+    return this.state.storage.transaction(async tx => {
+      let credits = await tx.get('guzheng-credits');
+      if (credits?.day !== day) credits = { day, keys: {} };
+      const { left, granted } = credits.keys[ownerHash] ?? { left: 0, granted: 0 };
+      if (grant === true) {
+        if (paidOn !== day || granted >= BUYER_DAILY_JOBS) return json({ status: 'not-credited' });
+        credits.keys[ownerHash] = { left: left + 1, granted: granted + 1 };
+        await tx.put('guzheng-credits', credits);
+        return json({ status: 'credited' });
+      }
+      let counter = await tx.get('counter');
+      if (counter?.day !== day) counter = { day, requests: 0, jobs: 0, bytes: 0 };
+      if (counter.jobs >= DAILY_JOBS || counter.bytes + bytes > DAILY_AUDIO_BYTES) return json({ error: 'RENDER_BUDGET' }, 429);
+      if (left < 1) return json({ status: 'available' });
+      credits.keys[ownerHash] = { left: left - 1, granted };
+      await tx.put('guzheng-credits', credits);
+      await tx.put('counter', { ...counter, jobs: counter.jobs + 1, bytes: counter.bytes + bytes });
+      return json({ status: 'credit-used' });
     });
   }
 }
