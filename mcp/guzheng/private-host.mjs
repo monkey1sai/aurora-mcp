@@ -37,7 +37,10 @@ const objectId = /^[a-f0-9]{64}$/;
 const audioPath = /^\/jobs\/([a-f0-9-]{36})\/audio(?:\/k\/([A-Za-z0-9_-]{1,256})\/?)?$/;
 const mcpPath = /^\/mcp(?:\/k\/[A-Za-z0-9_-]+\/?)?$/;
 export const privateRoutes = Object.freeze({
+  // One object rendering and storing, as the previous release's host asks for. Remove it with the release after this.
   create: '/guzheng-private/create',
+  compute: '/guzheng-private/compute',
+  store: '/guzheng-private/store',
   status: '/guzheng-private/status',
   audio: '/guzheng-private/audio',
 });
@@ -131,13 +134,13 @@ export function readPrivateJobRequest(request, env, stateId) {
   return { id, ownerHash, scope };
 }
 
-function privateJobCall(env, scope, id, ownerHash, route, body) {
+export function privateJobCall(env, scope, id, ownerHash, route, body, signal) {
   const object = env.JOBS.idFromName(id), physicalId = object.toString();
   if (!objectId.test(physicalId)) throw guzhengDenied();
   return env.JOBS.get(object).fetch('https://job' + route, {
     method: body === undefined ? 'GET' : 'POST',
     headers: { [PRIVATE_OWNER]: ownerHash, [PRIVATE_WORK]: id, [PRIVATE_ORIGIN]: scope.origin, [PRIVATE_OBJECT]: physicalId },
-    body,
+    body, signal, duplex: 'half',
   });
 }
 
@@ -165,16 +168,26 @@ function requestAdapters(env, scope, ownerHash) {
     return plan;
   }
   const jobStatus = id => privateJobCall(env, scope, id, ownerHash, privateRoutes.status);
-  // Refusals are thrown with their code. An error without one means the job stopped.
-  async function createJob(id, project, options) {
-    const response = await privateJobCall(env, scope, id, ownerHash, privateRoutes.create, JSON.stringify({ id, project, options }));
-    if (response.status === 500) throw new Error('the job object reported a platform failure');
+  // A new object computes the audio and has the object named by the job ID store it.
+  // Refusals are thrown with their code. An error without one means no audio was stored.
+  async function renderJob(id, project, options) {
+    const response = await privateJobCall(env, scope, crypto.randomUUID(), ownerHash, privateRoutes.compute, JSON.stringify({ id, project, options }));
+    if (response.status === 500) throw new Error('the computing object reported a platform failure');
+    // An object still running the previous release does not know the route.
+    if (response.status === 404) throw new Error('the computing object does not know this request');
     if (response.status === 422) {
       const failure = await response.json().catch(() => null);
       if (RENDER_FAILURES.includes(failure?.error)) throw coded(failure.error, String(failure.message || failure.error).slice(0, 300));
     }
     if (!response.ok) throw guzhengDenied();
     return response.json();
+  }
+  // True or false as the key store answers, undefined when it gave no answer twice.
+  async function stillAllowed() {
+    for (let look = 1; look <= 2; look++) {
+      const response = await keyCall(env, '/revalidate-guzheng', ownerHash).catch(() => null);
+      if (response?.ok || response?.status === 401) return response.ok;
+    }
   }
   return {
     buyerLimits: { dailyRenders: BUYER_DAILY_JOBS, dailyRequests: BUYER_DAILY_REQUESTS, retentionSeconds: 3600 },
@@ -211,25 +224,25 @@ function requestAdapters(env, scope, ownerHash) {
         if (!await budget(env, plan.bytes)) throw full();
       }
       const finished = info => ({ ...info, ...delivery(info.id), resultTool: 'get_render_result' });
-      const ids = [];
+      const id = crypto.randomUUID();
       for (let attempt = 1; attempt <= 2; attempt++) {
-        // The same key is checked again before a second job is started. Both attempts use one reservation.
-        if (attempt > 1 && !await revalidateGuzheng(env, ownerHash).catch(() => false)) throw guzhengDenied();
-        const id = crypto.randomUUID(), started = Date.now();
-        ids.push(id);
+        // The same key is checked again before a second computation. Both attempts use one reservation.
+        // When the key store cannot say, nothing more is computed and the buyer is not told the key is refused.
+        const allowed = attempt === 1 || await stillAllowed();
+        if (allowed === false) throw guzhengDenied();
+        if (!allowed) break;
+        const started = Date.now();
         try {
-          return finished(await createJob(id, project, options));
+          return finished(await renderJob(id, project, options));
         } catch (failure) {
           if (failure?.code === 'GUZHENG_ACCESS_DENIED' || RENDER_FAILURES.includes(failure?.code)) throw failure;
-          // The job object stopped before answering (for example it ran out of memory). Access was already granted.
+          // The computing object stopped before answering, or could not get the audio stored. Access was already granted.
           reportRenderFailure(failure, { stage: 'host', attempt, waitedMs: Date.now() - started,
             sampleRate: plan.sampleRate, bitDepth: plan.bitDepth, frames: plan.frames, voicing: plan.voicing });
         }
         // Only the answer may have been lost: audio that is already stored is handed over instead of made again.
-        for (const earlier of ids) {
-          const stored = await jobStatus(earlier).catch(() => null);
-          if (stored?.ok) return finished(await stored.json());
-        }
+        const stored = await jobStatus(id).catch(() => null);
+        if (stored?.ok) return finished(await stored.json());
       }
       // No audio and no job ID reached the buyer. Say it is free only when that was recorded.
       const credit = await creditCall(env, { ownerHash, grant: true, day }).then(response => response.json()).catch(failure => {
