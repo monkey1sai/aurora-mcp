@@ -107,14 +107,19 @@ const expectedRevision = i(0, 1000000).optional();
 export const Compose = ProjectInput.extend({ performance: guzhengPerformance().optional(), scene: scene.optional(), expectedRevision });
 
 export const GuzhengCreate = Create.extend({ kind: z.literal('music').optional() });
+export const ExpandedArpeggios = z.array(z.object({
+  group: GuzhengId, eventIds: z.array(GuzhengId).min(2).max(128),
+}).strict()).max(4096);
 const GuzhengWorkInput = ProjectInput.extend({
+  expandedArpeggios: ExpandedArpeggios.optional().describe('Optional unchanged timing declarations from the stored work.'),
   workId: z.uuidv4().describe('Work ID returned with the current score. Locates a work and does not authorize access.'),
   expectedRevision,
 });
 export const GuzhengWorkCompose = GuzhengWorkInput.extend({ performance: guzhengPerformance(noteTarget).optional(), scene: scene.optional() })
   .refine(({ performance, scene }) => (performance === undefined) !== (scene === undefined), 'Supply either scene or performance.');
 export const GuzhengWorkResize = GuzhengWorkInput.extend({ lengthBeats: n(0.05, 720) });
-export const GuzhengWorkRead = GuzhengWorkInput.extend({ options: RenderOptions.optional() });
+const GuzhengRenderOptions = RenderOptions.extend({ voicing: z.enum(['classic', 'natural']).optional() });
+export const GuzhengWorkRead = GuzhengWorkInput.extend({ options: GuzhengRenderOptions.optional() });
 export const GuzhengSceneNotes = z.array(NoteEvent.extend({ id: GuzhengId })).min(1).max(8192);
 // Client-owned user preset library (website localStorage shape); contents are sanitised server-side like the website.
 export const Library = z.object({ presets: z.array(z.record(z.string(), z.unknown())).max(500).default([]), favourites: z.array(z.string().max(120)).max(600).default([]) }).strict();

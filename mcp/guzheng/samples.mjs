@@ -1,5 +1,6 @@
 import { guzhengPerformancePlan } from '../../src/creation/guzheng/contract/performance.js';
 import { guzhengTrackVoices } from '../../src/dsp/guzheng/voices.js';
+import { naturalRecording } from '../../src/dsp/guzheng/selection.js';
 
 // Decoded mono PCM pins shared by the directory and private object-storage readers.
 // Each row is the exact byte length and lowercase SHA-256 of the whole S16LE file.
@@ -32,9 +33,11 @@ export function bindGuzhengWork(project, plan, { id, ownerHash, expiresAt }) {
     const track = project.tracks[trackIndex];
     if (track.mute) continue;
     const hasAutomation = track.events.some(event => event.type !== 'on');
-    for (const { attack } of guzhengTrackVoices(events, hasAutomation, plan, seed, bpm)) ids.add(attack.id);
+    for (const { attack } of guzhengTrackVoices(events, hasAutomation, plan, seed, bpm)) {
+      ids.add(plan.voicing === 'natural' ? naturalRecording(attack.id)[0] : attack.id);
+    }
   }
-  return Object.freeze({ id, ownerHash, expiresAt, ids: Object.freeze([...ids]) });
+  return Object.freeze({ id, ownerHash, expiresAt, ids: Object.freeze([...ids]), voicing: plan.voicing });
 }
 
 export function privateGuzhengAccess(work, { revalidate, read }) {
@@ -58,9 +61,9 @@ export function privateGuzhengAccess(work, { revalidate, read }) {
       if (!(bytes instanceof Uint8Array) || bytes.byteLength !== length || await sha256(bytes) !== expected) {
         throw guzhengDenied();
       }
-      // Only the opening 350 ms enters the renderer. The recorded tail stays in storage.
+      // Only natural playback needs the recorded decay.
       const pcm = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      const samples = new Float32Array(16800);
+      const samples = new Float32Array(work.voicing === 'natural' ? length / 2 : 16800);
       for (let i = 0; i < samples.length; i++) samples[i] = pcm.getInt16(i * 2, true) / 32768;
       await check(id, ownerHash);
       return samples;

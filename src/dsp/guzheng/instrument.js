@@ -1,5 +1,6 @@
 import { GUZHENG_21_TUNING } from '../../creation/guzheng/contract/score.js';
 import { guzhengTrackVoices, midiHz, modeFitsRenderBand } from './voices.js';
+import { naturalRecording } from './selection.js';
 
 const TAU = 2 * Math.PI;
 // Keep the coupled instrument at the previous voicing's integrated playback level.
@@ -29,8 +30,42 @@ function recordedPhase(sample, hz, ratio, joinEnd, coefficient, sr) {
   return Math.atan2(cosine, sine) - filterLag;
 }
 
-function mixVoice(voice, sample, sr, secondsPerBeat, L, R) {
-  if (!(sample instanceof Float32Array) || sample.length !== 16800) {
+function recordedTail(samples, id) {
+  const [file, cents] = naturalRecording(id), pcm = samples.get(file);
+  if (!(pcm instanceof Float32Array) || pcm.length <= 16800) {
+    throw dspError('GUZHENG_RENDER_UNAVAILABLE', 'The private guzheng recording is unavailable');
+  }
+  if (!cents) return pcm.subarray(0, pcm.length - 2);
+  const step = 2 ** (cents / 1200);
+  const result = new Float32Array(Math.floor((pcm.length - 2) / step));
+  for (let i = 0; i < result.length; i++) {
+    const at = i * step, j = Math.floor(at);
+    result[i] = pcm[j] + (at - j) * (pcm[j + 1] - pcm[j]);
+  }
+  return result;
+}
+
+// At low output rates a one-pole filter after interpolation cannot remove
+// folded partials. Band-limit the source before decimation, tracking bends.
+const RESOLUTION = 4096, LOBES = 10;
+const sinc = Float32Array.from({ length: RESOLUTION * LOBES + 1 }, (_, i) => {
+  const x = Math.PI * i / RESOLUTION;
+  return i ? Math.sin(x) / x * (0.5 + 0.5 * Math.cos(x / LOBES)) : 1;
+});
+
+function downsample(sample, position, step) {
+  const cutoff = 0.84 / Math.max(1, step), radius = LOBES / cutoff;
+  const start = Math.max(0, Math.ceil(position - radius));
+  const end = Math.min(sample.length - 1, Math.floor(position + radius));
+  let value = 0;
+  for (let j = start; j <= end; j++) {
+    value += sample[j] * sinc[Math.round(Math.abs(position - j) * cutoff * RESOLUTION)];
+  }
+  return value * cutoff;
+}
+
+function mixVoice(voice, sample, sr, secondsPerBeat, L, R, full) {
+  if (!(sample instanceof Float32Array) || (!full && sample.length !== 16800)) {
     throw dspError('GUZHENG_RENDER_UNAVAILABLE', 'The private guzheng attack is unavailable');
   }
   const { event, start, stop, string, velocity, duration, partial, attack: { ratio } } = voice;
@@ -54,7 +89,8 @@ function mixVoice(voice, sample, sr, secondsPerBeat, L, R) {
   const joinStart = joinEnd * (0.19 + 0.22 * length);
   const initialModelMix = 0.22 + 0.31 * (1 - length);
   const modes = [];
-  for (let overtone = 1; overtone <= 10; overtone++) {
+  const modeled = !full || partial;
+  for (let overtone = 1; modeled && overtone <= 10; overtone++) {
     const modeIndex = overtone * firstPartial;
     const stretch = modeIndex * Math.sqrt((1 + stiffness * modeIndex ** 2) / (1 + stiffness * firstPartial ** 2));
     const partialHz = stretch * hz;
@@ -101,12 +137,15 @@ function mixVoice(voice, sample, sr, secondsPerBeat, L, R) {
     }
     angle += TAU * hz * pitch / sr;
 
-    const attackMix = (1 - smooth(clamp((time - joinStart) / (joinEnd - joinStart), 0, 1)))
+    const attackMix = (modeled ? 1 - smooth(clamp((time - joinStart) / (joinEnd - joinStart), 0, 1)) : 1)
       * smooth(clamp((sample.length - position - 1) / 1300, 0, 1));
     let attack = 0;
     if (attackMix > 0) {
       const index = Math.floor(position), fraction = position - index;
-      const recorded = sample[index] + fraction * (sample[index + 1] - sample[index]);
+      const step = ratio * pitch * 48000 / sr;
+      const recorded = full && sr <= 24000
+        ? downsample(sample, position, step)
+        : sample[index] + fraction * (sample[index + 1] - sample[index]);
       filtered += antiAliasCoefficient * (recorded - filtered);
       low += lowCoefficient * (filtered - low);
       attack = low + (0.25 + 0.78 * velocity) * (filtered - low);
@@ -124,7 +163,7 @@ function mixVoice(voice, sample, sr, secondsPerBeat, L, R) {
     if (start + i >= stop) damping *= dampLoss;
     const onset = Math.min(1, time * 850);
     const natural = smooth(Math.min(1, (4.5 - time) * 8));
-    const modelMix = 1 - (1 - initialModelMix) * attackMix;
+    const modelMix = modeled ? 1 - (1 - initialModelMix) * attackMix : 0;
     const mixed = onset * natural * damping * (0.97 * attack * attackMix + 0.46 * stringSignal * modelMix);
     L[start + i] += mixed * leftGain;
     R[start + i] += mixed * rightGain;
@@ -171,9 +210,12 @@ export function guzhengRenderer(samples) {
     const sr = plan.sampleRate, secondsPerBeat = 60 / bpm;
     const voices = guzhengTrackVoices(track.events, automation.length > 0, plan, seed, bpm);
     const L = new Float32Array(plan.frames), R = new Float32Array(plan.frames);
+    const full = plan.voicing === 'natural', tails = new Map();
     let lastActive = 0;
     for (const voice of voices) {
-      if (mixVoice(voice, samples.get(voice.attack.id), sr, secondsPerBeat, L, R)) lastActive++;
+      const id = voice.attack.id;
+      if (full && !tails.has(id)) tails.set(id, recordedTail(samples, id));
+      if (mixVoice(voice, full ? tails.get(id) : samples.get(id), sr, secondsPerBeat, L, R, full)) lastActive++;
     }
     if (voices.length) addResonance(L, R, sr);
     return { L, R, lastActive };

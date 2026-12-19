@@ -84,11 +84,12 @@ export function guzhengStrokes(events, bpm, seed) {
   return strokes.sort(byTime);
 }
 
-export function guzhengRenderVoices(strokes, bpm, sampleRate, frames) {
+// A preflight counts the same scheduled work without allocating voices or
+// stopping at the first overflow. Rendering always enforces the hard limit.
+function schedule(strokes, bpm, sampleRate, frames, voices) {
   const secondsPerBeat = 60 / bpm;
   const release = Math.ceil(sampleRate * DAMP_SECONDS);
   const ring = Math.ceil(sampleRate * RING_SECONDS);
-  const voices = [];
   let work = 0;
   let endVoices = 0;
   for (const stroke of strokes) {
@@ -102,14 +103,24 @@ export function guzhengRenderVoices(strokes, bpm, sampleRate, frames) {
       throw unsupported('The harmonic is above the renderable band at this sample rate');
     }
     work += duration;
-    if (work > GUZHENG_VOICE_FRAMES) {
+    if (voices && work > GUZHENG_VOICE_FRAMES) {
       throw Object.assign(new Error('Guzheng voice duration exceeds the renderer budget'), { code: 'GUZHENG_RENDER_LIMIT' });
     }
     if (start + duration === frames && ++endVoices > LIMITS.events) {
       throw Object.assign(new Error('Too many guzheng voices can remain active at the end of a track'), { code: 'GUZHENG_RENDER_LIMIT' });
     }
-    voices.push({ ...stroke, start, stop, duration });
+    voices?.push({ ...stroke, start, stop, duration });
   }
+  return work;
+}
+
+export function guzhengVoiceFrames(strokes, bpm, sampleRate, frames) {
+  return schedule(strokes, bpm, sampleRate, frames, null);
+}
+
+export function guzhengRenderVoices(strokes, bpm, sampleRate, frames) {
+  const voices = [];
+  schedule(strokes, bpm, sampleRate, frames, voices);
   return voices;
 }
 
