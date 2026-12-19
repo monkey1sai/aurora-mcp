@@ -10,8 +10,9 @@ import { handleWebhook, WEBHOOK_PATH, MAX_WEBHOOK_BYTES } from './licensing/webh
 import { bindGuzhengWork, guzhengDenied, privateGuzhengAccess, sha256, usesGuzheng } from './guzheng/samples.mjs';
 import { guzhengRenderer } from '../src/dsp/guzheng/instrument.js';
 import { digestChunks, wavChunks } from './guzheng/wav-chunks.mjs';
+import { handOver, readAudio } from './guzheng/render-store.mjs';
 import { BUYER_DAILY_JOBS } from './licensing/key-store.mjs';
-import { boundedBody, budget, CLOUD_BYTES, cloudPlan, keyCall, PRIVATE_OWNER, privateObjectScope, privateRoutes,
+import { boundedBody, budget, CLOUD_BYTES, cloudPlan, keyCall, PRIVATE_OWNER, privateJobCall, privateObjectScope, privateRoutes,
   readPrivateJobRequest, RENDER_FAILURES, reportRenderFailure, revalidateGuzheng, samePrivateScope } from './guzheng/private-host.mjs';
 export { KeyStore } from './licensing/key-store.mjs';
 const UUID = /^[a-f0-9-]{36}$/;
@@ -194,6 +195,81 @@ export class RenderJob {
       return privateResponse();
     }
   }
+  // Buyer audio is computed in one object and stored in another (see guzheng/render-store.mjs).
+  // This is the computing one. It must never use this.state.storage, not even to read.
+  async computePrivate({ id: jobId, project, options, plan }, { id, ownerHash, scope }) {
+    try {
+      const expiresAt = Date.now() + TTL;
+      let attacks = await this.privateAccess(bindGuzhengWork(project, plan, { id, ownerHash, expiresAt }), scope).load(id, ownerHash);
+      let result;
+      try {
+        result = renderProject(project, options, { renderGuzhengTrack: guzhengRenderer(attacks), soloInPlace: true });
+      } catch (failure) {
+        // The buyer host has verified this caller, so a score the renderer cannot play is reported as such.
+        if (!RENDER_FAILURES.includes(failure?.code)) throw failure;
+        return json({ error: failure.code, message: String(failure.message).slice(0, 300) }, 422);
+      }
+      const { metrics } = result, audio = wavChunks(result, result.plan.sampleRate, result.plan.bitDepth, CHUNK);
+      result = attacks = undefined;
+      const { sha256, each: digests } = await digestChunks(audio);
+      const info = { id: jobId, status: 'artifact-ready', renderer: 'private-local', expiresAt, bytes: audio.bytes, sha256, metrics };
+      // The storing object checks the key again before and after it writes.
+      return json(await handOver({ info, digests, audio,
+        send: (body, signal) => privateJobCall(this.env, scope, jobId, ownerHash, privateRoutes.store, body, signal) }), 201);
+    } catch (failure) {
+      if (typeof failure?.code === 'string') return privateResponse();
+      reportRenderFailure(failure, { stage: 'job' });
+      return json({ error: 'GUZHENG_RENDER_INTERRUPTED' }, 500);
+    }
+  }
+  // This is the storing one, named by the job ID. Until its last transaction there is no job record, so a partly
+  // written file cannot be read; the same audio sent again overwrites it, or the alarm removes it.
+  async storePrivate(body, { id, ownerHash, scope }) {
+    if (this.storing) return json({ error: 'STORE_BUSY' }, 409);
+    this.storing = true;
+    const storage = this.state.storage;
+    let recorded = true;
+    try {
+      const audio = await readAudio(body, CHUNK), { info } = audio, now = Date.now();
+      if (info?.id !== id || info.status !== 'artifact-ready' || info.renderer !== 'private-local' ||
+          !info.metrics || typeof info.metrics !== 'object' || typeof info.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(info.sha256) ||
+          !Number.isSafeInteger(info.bytes) || info.bytes < 44 || info.bytes > CLOUD_BYTES ||
+          !Number.isSafeInteger(info.expiresAt) || info.expiresAt <= now || info.expiresAt > now + TTL + 60000) {
+        throw new Error('the audio is not described');
+      }
+      // Audio that is already here was stored by an earlier call whose answer got lost. It stays as it is.
+      const job = await storage.get('job'), expiresAt = job ? job.expiresAt : info.expiresAt;
+      recorded = !!job;
+      const access = this.privateAccess({ id, ownerHash, expiresAt, scope }, scope);
+      await access.check(id, ownerHash);
+      if (job) {
+        await audio.cancel();
+        if (job.kind !== PRIVATE_HTTPS_JOB || job.privateWork?.id !== id || job.privateWork.ownerHash !== ownerHash) throw guzhengDenied();
+        return json(job.info, 201);
+      }
+      await storage.setAlarm(expiresAt);
+      const chunkDigests = await audio.digests();
+      let audioChunks = 0;
+      // Storage takes its own copy before this put resolves, so the piece's buffer can be used again.
+      for await (const piece of audio.pieces(chunkDigests)) await storage.put('a' + audioChunks++, piece);
+      await storage.transaction(async tx => {
+        await tx.put(PRIVATE_CREATOR_BINDING, { id, ownerHash, sha256: info.sha256, scope, expiresAt });
+        await tx.put('job', { kind: PRIVATE_HTTPS_JOB, scope, privateWork: { id, ownerHash, expiresAt, scope }, info, expiresAt, audioChunks, chunkDigests });
+      });
+      await access.check(id, ownerHash);
+      return json(info, 201);
+    } catch (failure) {
+      if (typeof failure?.code === 'string') {
+        // Refused while this audio was being stored: nothing of it is kept.
+        if (!recorded) await storage.deleteAll();
+        return privateResponse();
+      }
+      reportRenderFailure(failure, { stage: 'write' });
+      return json({ error: 'GUZHENG_RENDER_INTERRUPTED' }, 500);
+    } finally {
+      this.storing = false;
+    }
+  }
   async readPrivate(request, job, route, binding) {
     try {
       if (request.method !== 'GET' || (route !== '/status' && route !== '/audio')) return privateResponse();
@@ -289,16 +365,18 @@ export class RenderJob {
     try {
       const binding = readPrivateJobRequest(request, this.env, this.state.id);
       if (!binding) return privateResponse();
-      if (route === privateRoutes.create && request.method === 'POST') {
+      if (route === privateRoutes.store && request.method === 'POST') return await this.storePrivate(request.body, binding);
+      if ((route === privateRoutes.create || route === privateRoutes.compute) && request.method === 'POST') {
         const body = await boundedBody(request, LIMITS.jsonBytes + 2000);
         const { id, project, options = {} } = JSON.parse(new TextDecoder().decode(body));
-        if (id !== binding.id || !usesGuzheng(project) || typeof this.env.GUZHENG_PRIVATE_SAMPLES?.get !== 'function') {
+        if ((id === binding.id) !== (route === privateRoutes.create) || !usesGuzheng(project) || typeof this.env.GUZHENG_PRIVATE_SAMPLES?.get !== 'function') {
           return privateResponse();
         }
         const plan = cloudPlan(project, options);
+        if (route === privateRoutes.compute) return await this.computePrivate({ id, project, options, plan }, binding);
         return this.renderPrivate(request, { id, project, options, plan }, Date.now() + TTL, binding);
       }
-      if (request.method !== 'GET' || route === privateRoutes.create) return privateResponse();
+      if (request.method !== 'GET' || (route !== privateRoutes.status && route !== privateRoutes.audio)) return privateResponse();
       const job = await this.state.storage.get('job');
       if (!job) return json({ error: 'JOB_EXPIRED_OR_MISSING' }, 404);
       return this.readPrivate(request, job, route === privateRoutes.status ? '/status' : '/audio', binding);

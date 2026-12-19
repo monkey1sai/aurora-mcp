@@ -1,6 +1,7 @@
-// What a buyer gets, and is charged, when the render job object stops before it answers.
-// Most cases drive the real buyer Worker with a scripted job object. The ones that need a finished
-// recording use the real RenderJob and skip without the private PCM bank; the last one needs the packed Worker.
+// What a buyer gets, and is charged, when the platform stops an object that renders or stores the audio.
+// One object computes and never touches its storage; another one, named by the job ID, stores the audio.
+// Most cases drive the real buyer Worker with a scripted object, or hand synthetic audio to the real RenderJob.
+// The ones that need a finished recording skip without the private PCM bank; the last one needs the packed Worker.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash, createHmac } from 'node:crypto';
@@ -11,6 +12,9 @@ import { pathToFileURL } from 'node:url';
 import worker, { AdmissionBudget, GuzhengWorks, KeyStore, RenderJob } from '../guzheng-commerce/buyer-worker.mjs';
 import { privateGuzhengAccess, bindGuzhengWork } from '../guzheng/samples.mjs';
 import { digestChunks, wavChunks } from '../guzheng/wav-chunks.mjs';
+import { audioBody, handOver } from '../guzheng/render-store.mjs';
+import { privateJobCall, privateRoutes } from '../guzheng/private-host.mjs';
+import aurora from '../cloud-worker.mjs';
 import { hashKey } from '../licensing/keys.mjs';
 import { buyerPlayback } from '../../src/creation/guzheng/performance/buyer-score.js';
 import { encodePcmWav, renderPlan, renderProject } from '../../src/creation/render.js';
@@ -97,19 +101,21 @@ const scenario = run => async t => {
       };
     };
     await run({ env, log, buy, refund: orderId => hook(env, 'refund', orderId),
-      site: async () => (await storageOf(env.BUDGET, 'daily').get('counter'))?.jobs ?? 0 });
+      site: async () => (await storageOf(env.BUDGET, 'daily').get('counter'))?.jobs ?? 0 }, t);
   } finally { globalThis.fetch = realFetch; }
 };
 
-// A scripted job object. Each entry of `script` answers one create; the last entry repeats.
+// A scripted computing object. Each entry of `script` answers one compute call; the last entry repeats.
+// The result lists the computing objects, and `jobs` the job ID each was asked to store under.
 const stop = () => { throw new Error(RESET); };
 const ready = id => Response.json({ id, status: 'artifact-ready', bytes: 1, sha256: 'f'.repeat(64) }, { status: 201 });
 function scripted(env, script, { status = () => Response.json({ error: 'JOB_EXPIRED_OR_MISSING' }, { status: 404 }) } = {}) {
-  const created = [];
+  const created = Object.assign([], { jobs: [] });
   env.JOBS = { idFromName: env.JOBS.idFromName, get: () => ({ fetch: async (url, init) => {
-    const id = init.headers['x-aurora-private-work'];
-    if (url.endsWith('/status')) return status(id, created);
-    created.push(id);
+    const object = init.headers['x-aurora-private-work'];
+    if (url.endsWith('/status')) return status(object, created);
+    const { id } = JSON.parse(init.body);
+    created.push(object); created.jobs.push(id);
     return (script[created.length - 1] ?? script.at(-1))(id);
   } }) };
   return created;
@@ -122,17 +128,18 @@ const interrupted = answer => {
 };
 const FREE = /does not count toward your daily renders/, COUNTED = /used one daily render/;
 
-test('a stopped render is made again once in a new job and costs one daily render', scenario(async ({ env, log, buy, site }) => {
+test('a stopped computation is made again once by a new object under the same job ID and costs one daily render', scenario(async ({ env, log, buy, site }) => {
   const buyer = await buy('order-retry'), created = scripted(env, [stop, ready]);
   const answer = await buyer.render();
   assert.equal(answer.status, 'artifact-ready');
-  assert.equal(created.length, 2); assert.notEqual(created[0], created[1]);
-  assert.equal(answer.data.id, created[1]); assert.equal(answer.data.downloadUrl, `${ORIGIN}/jobs/${created[1]}/audio`);
+  const [id] = created.jobs;
+  assert.equal(created.length, 2); assert.equal(new Set([...created, id]).size, 3); assert.equal(created.jobs[1], id);
+  assert.equal(answer.data.id, id); assert.equal(answer.data.downloadUrl, `${ORIGIN}/jobs/${id}/audio`);
   assert.equal(await buyer.used(), 1); assert.equal(await site(), 1);
   // The platform's reason is in the log, without anything that identifies the buyer or the job.
   const [line, ...rest] = log.filter(entry => entry.includes('guzheng render'));
   assert.equal(rest.length, 0); assert.ok(line.includes(RESET)); assert.match(line, /"attempt":1/);
-  for (const secret of [buyer.bearer, buyer.hash, buyer.workId, 'order-retry', ...created]) assert.ok(!log.join('\n').includes(secret));
+  for (const secret of [buyer.bearer, buyer.hash, buyer.workId, 'order-retry', id, ...created]) assert.ok(!log.join('\n').includes(secret));
 }));
 
 test('what the platform says is cleaned before it is logged', scenario(async ({ env, log, buy }) => {
@@ -231,7 +238,7 @@ test('a job that answers is never repeated or credited', scenario(async ({ env, 
   const buyer = await buy('order-answers');
   let count = 0;
   for (const [status, body, code] of [[403, { error: 'GUZHENG_ACCESS_DENIED' }, 'GUZHENG_ACCESS_DENIED'],
-    [422, { error: 'GUZHENG_RENDER_LIMIT', message: 'GUZHENG_RENDER_LIMIT: too many' }, 'GUZHENG_RENDER_LIMIT'], [404, {}, 'GUZHENG_ACCESS_DENIED']]) {
+    [422, { error: 'GUZHENG_RENDER_LIMIT', message: 'GUZHENG_RENDER_LIMIT: too many' }, 'GUZHENG_RENDER_LIMIT']]) {
     const created = scripted(env, [() => Response.json(body, { status })]);
     assert.equal((await buyer.render()).data.code, code); assert.equal(created.length, 1); assert.equal(await buyer.used(), ++count);
   }
@@ -242,12 +249,41 @@ test('audio that was stored before the connection broke is delivered, not made a
   const buyer = await buy('order-stored');
   const first = scripted(env, [stop], { status: id => ready(id) });
   const answer = await buyer.render();
-  assert.equal(answer.status, 'artifact-ready'); assert.deepEqual(first, [answer.data.id]); assert.equal(await buyer.used(), 1);
-  // The same when only a later look finds the first job's audio.
-  const late = scripted(env, [stop], { status: (id, created) => created.length === 2 && id === created[0] ? ready(id) : stop() });
+  assert.equal(answer.status, 'artifact-ready'); assert.equal(first.length, 1); assert.equal(answer.data.id, first.jobs[0]); assert.equal(await buyer.used(), 1);
+  // The same when only a later look finds the audio.
+  const late = scripted(env, [stop], { status: (id, created) => created.length === 2 ? ready(id) : stop() });
   const second = await buyer.render();
-  assert.equal(second.status, 'artifact-ready'); assert.equal(second.data.id, late[0]); assert.equal(late.length, 2);
+  assert.equal(second.status, 'artifact-ready'); assert.equal(second.data.id, late.jobs[0]); assert.equal(late.length, 2);
   assert.equal(await storageOf(env.BUDGET, 'daily').get('guzheng-credits'), undefined);
+}));
+
+test('a key store that cannot answer before the second attempt is asked again, then the render is given back', scenario(async ({ env, buy }) => {
+  const buyer = await buy('order-keys-down'), keys = env.KEYS;
+  let stopped = false, faults = 0;
+  const stopping = () => { stopped = true; return stop(); };
+  // Faults start once the first computation has stopped. A 503 is as little of an answer as a lost connection.
+  const failing = (times, fault) => { stopped = false; faults = 0; env.KEYS = { idFromName: keys.idFromName, instances: keys.instances, get: id => ({ fetch: async (url, init) =>
+    stopped && url.endsWith('/revalidate-guzheng') && faults < times ? (faults++, fault()) : keys.get(id).fetch(url, init) }) }; };
+  const lost = () => { throw new Error('Network connection lost.'); }, busy = () => Response.json({ error: 'BUSY' }, { status: 503 });
+  for (const fault of [lost, busy]) {
+    const used = await buyer.used();
+    failing(1, fault);
+    const twice = scripted(env, [stopping, ready]);
+    assert.equal((await buyer.render()).status, 'artifact-ready'); assert.equal(twice.length, 2); assert.equal(await buyer.used(), used + 1);
+    failing(Infinity, fault);
+    const once = scripted(env, [stopping, ready]);
+    assert.match(interrupted(await buyer.render()), FREE); assert.equal(once.length, 1); assert.equal(faults, 2);
+    env.KEYS = keys;
+    scripted(env, [ready]);
+    assert.equal((await buyer.render()).status, 'artifact-ready'); assert.equal(await buyer.used(), used + 2);
+  }
+}));
+
+test('objects of the previous release that do not know the new routes never look like a denial', scenario(async ({ env, buy }) => {
+  const buyer = await buy('order-rollout');
+  // What the previous RenderJob answers on a route it does not know.
+  const created = scripted(env, [() => Response.json({ error: 'JOB_EXPIRED_OR_MISSING' }, { status: 404 })]);
+  assert.match(interrupted(await buyer.render()), FREE); assert.equal(created.length, 2); assert.equal(await buyer.used(), 1);
 }));
 
 test('when the free place cannot be recorded the buyer is told the render counted', scenario(async ({ env, log, buy }) => {
@@ -290,14 +326,16 @@ test('the shared admission route is unchanged and the free-place route accepts o
   assert.deepEqual(await storage.get('counter'), { day, requests: 1, jobs: 2, bytes: 10000 });
 });
 
-// The reported incident: the real job object renders, then is reset part way through writing the audio.
-// 'caught' is the same failure seen inside the object only; 'answer' loses the reply after everything was stored.
-function resetWhileWriting(env, deaths, stage = 'write') {
-  const jobs = env.JOBS, started = [];
-  env.JOBS = { idFromName: jobs.idFromName, get: id => ({ fetch: (url, init) => {
-    const stub = jobs.get(id);
-    if (!url.endsWith('/create') || started.push(id.toString()) > deaths) return stub.fetch(url, init);
-    const { storage } = jobs.instances.get(id.toString()).state, put = storage.put.bind(storage);
+// The reported incident: an object is replaced while it renders and its first write is refused.
+// Here the storing object is stopped part way instead. 'caught' is the same failure seen inside the object only;
+// 'answer' loses the reply after everything was stored.
+function resetWhileStoring(env, deaths, stage = 'write') {
+  const jobs = env.JOBS, seen = { compute: [], store: [] };
+  env.JOBS = { idFromName: jobs.idFromName, instances: jobs.instances, get: (id, stub = jobs.get(id)) => ({ fetch: (url, init) => {
+    const hex = id.toString(), route = new URL(url).pathname.split('/').at(-1);
+    seen[route]?.push(hex);
+    if (route !== 'store' || seen.store.length > deaths) return stub.fetch(url, init);
+    const { storage } = jobs.instances.get(hex).state, put = storage.put.bind(storage);
     return new Promise((resolve, reject) => {
       storage.put = async (name, value) => {
         if (stage === 'answer' || name !== 'a1') return put(name, value);
@@ -308,7 +346,7 @@ function resetWhileWriting(env, deaths, stage = 'write') {
       stub.fetch(url, init).then(stage === 'answer' ? () => reject(new Error('Network connection lost.')) : resolve, reject).finally(() => { storage.put = put; });
     });
   } }) };
-  return started;
+  return seen;
 }
 const download = async (env, buyer, answer) => {
   const response = await worker.fetch(new Request(answer.data.downloadUrl, { headers: { authorization: 'Bearer ' + buyer.bearer } }), env);
@@ -319,31 +357,187 @@ const download = async (env, buyer, answer) => {
   return answer.data.sha256;
 };
 
-test('a job reset while writing its audio is replaced by one that delivers the same file', needsBank, scenario(async ({ env, buy }) => {
+// Synthetic audio of eight chunks, offered to the real storing object the way a computing object does.
+const CHUNK = 65536, JOB = '11111111-2222-3333-4444-555555555555';
+async function recording(id, pitch = 0.01) {
+  const L = Float32Array.from({ length: 80000 }, (_, i) => Math.sin(i * pitch)), audio = wavChunks({ L, R: L }, 48000, 24, CHUNK);
+  const { sha256, each } = await digestChunks(audio);
+  const info = { id, status: 'artifact-ready', renderer: 'private-local', expiresAt: Date.now() + 3600000, bytes: audio.bytes, sha256, metrics: { peakDb: -1 } };
+  return { audio, each, info, whole: encodePcmWav(L, L, 48000, 24) };
+}
+async function offer(env, buyer, { id = JOB, pitch } = {}) {
+  const made = await recording(id, pitch), { audio, each, info } = made;
+  const send = (body, signal) => privateJobCall(env, { origin: ORIGIN }, id, buyer.hash, privateRoutes.store, body, signal);
+  return { ...made, send, storage: storageOf(env.JOBS, id), give: () => handOver({ info, digests: each, audio, send }) };
+}
+const statusOf = (env, buyer, id = JOB) => privateJobCall(env, { origin: ORIGIN }, id, buyer.hash, privateRoutes.status);
+const audioOf = async (env, buyer, id = JOB) => {
+  const response = await privateJobCall(env, { origin: ORIGIN }, id, buyer.hash, privateRoutes.audio);
+  return response.ok ? digest(new Uint8Array(await response.arrayBuffer())) : response.status;
+};
+
+test('a store that is interrupted is sent the same audio again under the same job ID', scenario(async ({ env, log, buy }) => {
+  const buyer = await buy('order-resend'), jobs = env.JOBS;
+  for (const [deaths, stage] of [[1, 'write'], [2, 'write'], [2, 'caught']]) {
+    const id = crypto.randomUUID(), seen = resetWhileStoring(env, deaths, stage);
+    const { give, info, whole, storage } = await offer(env, buyer, { id });
+    assert.deepEqual(await give(), info); assert.equal(seen.store.length, deaths + 1);
+    assert.equal(new Set(seen.store).size, 1); assert.equal(await audioOf(env, buyer, id), digest(whole));
+    assert.equal(storage.values.size, 8 + 2); assert.equal(storage.alarm, info.expiresAt);
+    env.JOBS = jobs;
+  }
+  // Each stop is in the log, without the job, the key or the order.
+  const lines = log.filter(line => line.includes('"stage":"store"'));
+  assert.equal(lines.length, 5); assert.match(lines[0], /"attempt":1/); assert.ok(lines[0].includes(RESET));
+  for (const secret of [buyer.hash, buyer.bearer, 'order-resend']) assert.ok(!log.join('\n').includes(secret));
+}));
+
+test('audio that was stored while only the answer was lost is neither written again nor kept twice', scenario(async ({ env, buy }) => {
+  const buyer = await buy('order-answer'), jobs = env.JOBS;
+  const seen = resetWhileStoring(env, 1, 'answer'), { give, info, storage, whole } = await offer(env, buyer);
+  const put = storage.put, writes = [];
+  storage.put = async function (name, value) { writes.push(name); return put.call(this, name, value); };
+  assert.deepEqual(await give(), info); assert.equal(seen.store.length, 2);
+  assert.equal(writes.filter(name => name === 'a0').length, 1); assert.equal(writes.filter(name => name === 'job').length, 1);
+  env.JOBS = jobs;
+  // A second computation of the same request gets the stored file too, and cannot replace it.
+  const again = await offer(env, buyer, { pitch: 0.02 });
+  assert.notEqual(again.info.sha256, info.sha256);
+  assert.deepEqual(await again.give(), info); assert.equal(await audioOf(env, buyer), digest(whole));
+}));
+
+test('a storing object that never answers is given up and asked again', scenario(async ({ env, log, buy }, t) => {
+  const buyer = await buy('order-silent'), { info, each, audio, send } = await offer(env, buyer);
+  let calls = 0;
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    const limit = new AbortController();
+    setTimeout(() => limit.abort(new DOMException('took too long', 'TimeoutError')), ms / 1000);
+    return limit.signal;
+  });
+  const silent = (_body, signal) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+  assert.deepEqual(await handOver({ info, digests: each, audio, send: (...args) => ++calls === 1 ? silent(...args) : send(args[0]) }), info);
+  assert.equal(calls, 2); assert.ok(log.some(line => line.includes('TimeoutError')));
+}));
+
+test('a half-written job cannot be read, and is removed when nobody completes it', scenario(async ({ env, buy }) => {
+  const buyer = await buy('order-half'), jobs = env.JOBS;
+  resetWhileStoring(env, 3);
+  const { give, info, storage } = await offer(env, buyer);
+  await assert.rejects(give(), failure => failure.code === undefined);
+  env.JOBS = jobs;
+  assert.deepEqual([...storage.values.keys()], ['a0']); assert.equal((await statusOf(env, buyer)).status, 404); assert.equal(await audioOf(env, buyer), 404);
+  assert.equal(storage.alarm, info.expiresAt);
+  await env.JOBS.instances.get(env.JOBS.idFromName(JOB).toString()).alarm();
+  assert.equal(storage.values.size, 0);
+}));
+
+test('a refund or a disabled key while audio is being stored leaves nothing behind', scenario(async ({ env, buy, refund }) => {
+  const jobs = env.JOBS;
+  for (const [name, at] of [['order-refund-resend', 'resend'], ['order-refund-commit', 'commit']]) {
+    const buyer = await buy(name), id = crypto.randomUUID(), seen = resetWhileStoring(env, at === 'resend' ? 1 : 0), { give, storage } = await offer(env, buyer, { id });
+    const put = storage.put;
+    storage.put = async function (key, value) { if (at === 'commit' ? key === 'job' : key === 'a0') await refund(name); return put.call(this, key, value); };
+    await assert.rejects(give(), { code: 'GUZHENG_ACCESS_DENIED' }); assert.equal(seen.store.length, at === 'resend' ? 2 : 1);
+    env.JOBS = jobs;
+    assert.equal(storage.values.size, 0, at);
+    assert.notEqual((await statusOf(env, buyer, id)).status, 200);
+  }
+}));
+
+test('audio that is altered, short, long or wrongly described is not accepted', scenario(async ({ env, buy }) => {
+  const buyer = await buy('order-altered'), { audio, each, info, send, storage, give } = await offer(env, buyer);
+  const bytesOf = async (...parts) => new Uint8Array(await new Response(audioBody(...parts)).arrayBuffer());
+  const good = await bytesOf(info, each, audio), flipped = Uint8Array.from(good); flipped[good.length - 1000] ^= 1;
+  const cases = { flipped, short: good.subarray(0, -1), long: new Uint8Array([...good, 0]), empty: new Uint8Array(), 'no header': good.subarray(4),
+    'one chunk short': good.subarray(0, good.length - (info.bytes % CHUNK)), 'digests short': await bytesOf(info, each.subarray(32), audio) };
+  for (const [label, change] of Object.entries({ 'other job': { id: crypto.randomUUID() }, 'wrong size': { bytes: info.bytes - 1 }, 'too large': { bytes: 32000001 },
+    expired: { expiresAt: Date.now() - 1 }, 'kept too long': { expiresAt: Date.now() + 3600000 * 2 }, 'no metrics': { metrics: undefined }, 'not finished': { status: 'queued' }, 'bad digest': { sha256: 'x' } })) {
+    cases[label] = await bytesOf({ ...info, ...change }, each, audio);
+  }
+  for (const [label, body] of Object.entries(cases)) {
+    const response = await send(body);
+    assert.equal(response.status, 500, label); assert.equal(storage.values.has('job'), false, label); assert.equal((await statusOf(env, buyer)).status, 404, label);
+  }
+  // The same object still takes the right audio afterwards.
+  assert.deepEqual(await give(), info); assert.equal(await audioOf(env, buyer), info.sha256);
+}));
+
+test('only one of two simultaneous stores for a job is accepted', scenario(async ({ env, buy }) => {
+  const buyer = await buy('order-race'), one = await offer(env, buyer), two = await offer(env, buyer, { pitch: 0.02 });
+  const answers = await Promise.all([one, two].map(({ send, info, each, audio }) => send(audioBody(info, each, audio))));
+  assert.deepEqual(answers.map(answer => answer.status), [201, 409]);
+  assert.equal(await audioOf(env, buyer), one.info.sha256); assert.equal(one.storage.values.size, 8 + 2);
+}));
+
+test('the computing and storing routes answer only the buyer host', scenario(async ({ env, buy }) => {
+  const buyer = await buy('order-outside'), { info, each, audio, storage } = await offer(env, buyer), reached = [];
+  const body = () => new Response(audioBody(info, each, audio)).arrayBuffer();
+  const jobs = env.JOBS, physical = jobs.idFromName(JOB).toString();
+  const headers = { 'x-aurora-private-owner': buyer.hash, 'x-aurora-private-work': JOB, 'x-aurora-private-origin': ORIGIN, 'x-aurora-private-object': physical };
+  const object = jobs.instances.get(physical), post = async (target, route, changes = {}, url = 'https://job') =>
+    (await target.fetch(new Request(url + route, { method: 'POST', headers: { ...headers, ...changes }, body: await body() }))).status;
+  for (const route of [privateRoutes.compute, privateRoutes.store]) {
+    for (const name of Object.keys(headers)) assert.equal(await post(object, route, { [name]: 'f'.repeat(64) + '0' }), 403, name);
+    assert.equal(await post(object, route, {}, 'https://elsewhere.example'), 403);
+    assert.equal((await object.fetch(new Request('https://job' + route, { headers }))).status, 403);
+    // Aurora's Worker has the same class but no guzheng origin.
+    const { GUZHENG_PRIVATE_ORIGIN, ...auroraEnv } = env;
+    assert.equal(await post(new RenderJob({ id: jobs.idFromName(JOB), storage: new AtomicStorage() }, auroraEnv), route), 403);
+  }
+  const spied = { ...env, ASSETS: { fetch: async () => new Response(null, { status: 404 }) }, JOBS: { idFromName: jobs.idFromName, get: () => ({ fetch: async request => { reached.push(new URL(request.url ?? request).pathname); return new Response(null, { status: 404 }); } }) } };
+  for (const target of [worker, aurora]) for (const route of [privateRoutes.compute, privateRoutes.store, `/jobs/${JOB}/store`, `/jobs/${JOB}/compute`, `/jobs/${JOB}${privateRoutes.store}`]) {
+    const response = await target.fetch(new Request(ORIGIN + route, { method: 'POST', headers: { ...headers, authorization: 'Bearer ' + buyer.bearer }, body: await body() }), spied);
+    assert.ok([401, 403, 404].includes(response.status), route + response.status);
+  }
+  assert.deepEqual(reached, []); assert.equal(storage.values.size, 0);
+}));
+
+test('the computing object never touches its storage, and the audio is complete', needsBank, scenario(async ({ env, buy }) => {
+  const buyer = await buy('order-computes'), jobs = env.JOBS, computing = [];
+  let touched = 0;
+  // From the moment it is asked to compute, any use of its own storage fails, as after being replaced.
+  env.JOBS = { idFromName: jobs.idFromName, get: id => ({ fetch: (url, init) => {
+    const stub = jobs.get(id);
+    if (url.endsWith('/compute')) {
+      computing.push(id.toString());
+      jobs.instances.get(id.toString()).state.storage = new Proxy({}, { get() { touched++; throw new Error('Durable Object reset because its code was updated.'); } });
+    }
+    return stub.fetch(url, init);
+  } }) };
+  const answer = await buyer.render();
+  assert.equal(answer.status, 'artifact-ready'); assert.equal(touched, 0); assert.equal(computing.length, 1);
+  await download(env, buyer, answer); assert.equal(await buyer.used(), 1);
+  assert.notEqual(computing[0], jobs.idFromName(answer.data.id).toString());
+  // The record is the one the previous release writes and reads, so either release serves the other's audio.
+  const project = buyerPlayback(buyer.project), id = crypto.randomUUID();
+  const before = await privateJobCall({ ...env, JOBS: jobs }, { origin: ORIGIN }, id, buyer.hash, privateRoutes.create, JSON.stringify({ id, project, options: QUICK }));
+  assert.equal(before.status, 201);
+  const [was, is] = [id, answer.data.id].map(job => storageOf(jobs, job));
+  const shape = async (storage, job) => JSON.parse(JSON.stringify([...storage.values].sort(([a], [b]) => a < b ? -1 : 1))
+    .replaceAll(job, 'JOB').replaceAll(jobs.idFromName(job).toString(), 'OBJECT').replaceAll(String((await storage.get('job')).expiresAt), '0').replace(/"renderMs":[\d.]+/, '"renderMs":0'));
+  assert.deepEqual(await shape(is, answer.data.id), await shape(was, id)); assert.equal(is.alarm, (await is.get('job')).expiresAt);
+}));
+
+test('a store that keeps failing leads to one more computation, then to a free place', needsBank, scenario(async ({ env, buy }) => {
   const buyer = await buy('order-real'), plain = env.JOBS;
   const expected = await download(env, buyer, await buyer.render());
-  for (const stage of ['write', 'caught']) {
+  for (const [deaths, computed] of [[2, 1], [3, 2], [5, 2]]) {
     env.JOBS = plain;
-    const used = await buyer.used(), started = resetWhileWriting(env, 1, stage);
-    const answer = await buyer.render();
-    assert.equal(answer.status, 'artifact-ready', stage); assert.equal(started.length, 2);
+    const used = await buyer.used(), seen = resetWhileStoring(env, deaths), answer = await buyer.render();
+    assert.equal(answer.status, 'artifact-ready'); assert.equal(seen.compute.length, computed); assert.equal(seen.store.length, deaths + 1);
+    assert.equal(new Set(seen.store).size, 1); assert.equal(seen.store[0], plain.idFromName(answer.data.id).toString());
     assert.equal(await download(env, buyer, answer), expected); assert.equal(await buyer.used(), used + 1);
-    // Nothing of the stopped job stays behind.
-    assert.equal(plain.instances.get(started[0]).state.storage.values.size, 0);
   }
   env.JOBS = plain;
-  const started = resetWhileWriting(env, 2);
-  assert.match(interrupted(await buyer.render()), FREE); assert.equal(started.length, 2);
+  const seen = resetWhileStoring(env, 6);
+  assert.match(interrupted(await buyer.render()), FREE); assert.equal(seen.compute.length, 2); assert.equal(seen.store.length, 6);
   env.JOBS = plain;
   const used = await buyer.used();
   assert.equal(await download(env, buyer, await buyer.render()), expected); assert.equal(await buyer.used(), used);
-  // Written in full, and only the answer was lost.
-  const lost = resetWhileWriting(env, 1, 'answer');
-  assert.equal(await download(env, buyer, await buyer.render()), expected); assert.equal(lost.length, 1);
+  assert.equal((await storageOf(env.BUDGET, 'daily').get('guzheng-credits')).keys[buyer.hash].granted, 1);
 }));
 
 test('chunks and digests are exactly those of the whole encoded file', async () => {
-  const CHUNK = 65536;
   // One sample either side of where a chunk ends, a short one, an empty one and the longest deployed render.
   const lengths = width => [0, 1, 2, ...[1, 2, 7].flatMap(n => { const edge = Math.floor((n * CHUNK - 44) / (2 * width)); return [edge - 1, edge, edge + 1]; }), 16000];
   for (const sampleRate of [16000, 24000, 44100, 48000]) for (const bitDepth of [16, 24]) {
@@ -386,33 +580,48 @@ test('a buyer receives exactly the file the shared renderer and encoder make', {
   }
 }));
 
-// The packed Worker in local workerd. The wrapper aborts a job object for real while it is writing its audio,
-// as many times as the test asks for through /test/abort/<n>.
+// The packed Worker in local workerd. The wrapper aborts objects for real: a storing one while it writes its audio,
+// or a computing one as it starts, as many times as the test asks for through /test/<store|compute>/<n>.
+// It also counts the calls, and every use of storage by an object that computes. /test/race sends two bodies to one
+// storing object at once, as streams from inside the Worker like the computing object does.
 const WRAPPER = `
 import worker, * as packed from './${bundle ? path.basename(bundle) : ''}';
-let aborts = 0;
+let left = { store: 0, compute: 0 }, seen = { store: 0, compute: 0, touched: 0 };
 export const { AdmissionBudget, GuzhengWorks, KeyStore } = packed;
 export class RenderJob extends packed.RenderJob {
   constructor(state, env) {
-    const real = state.storage, storage = {};
-    for (const name of ['get', 'put', 'list', 'delete', 'deleteAll', 'setAlarm']) storage[name] = (...args) => real[name](...args);
-    storage.transaction = run => real.transaction(tx => run({
-      get: name => tx.get(name), list: options => tx.list(options), setAlarm: time => tx.setAlarm(time),
-      put: (name, value) => {
-        if (name === 'a1' && aborts > 0) { aborts--; state.abort('synthetic platform reset'); }
-        return tx.put(name, value);
-      },
-    }));
+    const real = state.storage, storage = {}, role = {};
+    for (const name of ['get', 'put', 'list', 'delete', 'deleteAll', 'setAlarm', 'transaction']) storage[name] = (...args) => {
+      if (role.computes) seen.touched++;
+      if (name === 'put' && args[0] === 'a1' && left.store > 0) { left.store--; state.abort('synthetic platform reset'); }
+      return real[name](...args);
+    };
     super({ id: state.id, storage }, env);
+    this.role = role; this.stop = () => state.abort('synthetic platform reset');
+  }
+  fetch(request) {
+    const route = new URL(request.url).pathname.split('/').at(-1);
+    if (route in left) seen[route]++;
+    if (route === 'compute') { this.role.computes = true; if (left.compute > 0) { left.compute--; this.stop(); } }
+    return super.fetch(request);
   }
 }
-export default { fetch(request, env, ctx) {
-  const asked = new URL(request.url).pathname.match(/^\\/test\\/abort\\/(\\d)$/);
-  if (asked) { aborts = Number(asked[1]); return new Response('ok'); }
+export default { async fetch(request, env, ctx) {
+  if (new URL(request.url).pathname === '/test/race') {
+    const headers = JSON.parse(request.headers.get('x-test-headers')), split = Number(request.headers.get('x-test-split')), both = new Uint8Array(await request.arrayBuffer());
+    return Response.json(await Promise.all([both.subarray(0, split), both.subarray(split)].map(async bytes => {
+      let at = 0;
+      const body = new ReadableStream({ pull(controller) { controller.enqueue(bytes.slice(at, at += 65536)); if (at >= bytes.length) controller.close(); } });
+      const response = await env.JOBS.get(env.JOBS.idFromName(headers['x-aurora-private-work'])).fetch('https://job/guzheng-private/store', { method: 'POST', headers, body });
+      return { status: response.status, sha256: (await response.json()).sha256 };
+    })));
+  }
+  const asked = new URL(request.url).pathname.match(/^\\/test\\/(store|compute)\\/(\\d)$/);
+  if (asked) { const before = seen; seen = { store: 0, compute: 0, touched: 0 }; left = { store: 0, compute: 0, [asked[1]]: Number(asked[2]) }; return Response.json(before); }
   return worker.fetch(request, env, ctx);
 } };`;
 
-test('in real workerd an aborted job is replaced, and each free place is used once', { skip: !(bundle && miniflareDir && bank) && 'requires the packed Worker, Miniflare and the private PCM bank', timeout: 300000 }, async t => {
+test('in real workerd an aborted store is sent again, and each free place is used once', { skip: !(bundle && miniflareDir && bank) && 'requires the packed Worker, Miniflare and the private PCM bank', timeout: 300000 }, async t => {
   const { Miniflare, convertV4MiniflareOptions } = await import(pathToFileURL(path.join(miniflareDir, 'dist/src/index.js')).href);
   const mails = [];
   const mf = new Miniflare(convertV4MiniflareOptions({
@@ -439,7 +648,8 @@ test('in real workerd an aborted job is replaced, and each free place is used on
   const used = async () => json(await send('/admin/api/list', { headers: { authorization: 'Bearer synthetic-admin' } })).keys[0].today.jobs;
   const { workId, project: empty } = (await tool('create_project', { axes: { rhythm: { bpm: 120, bars: 1 } } })).data;
   const { project } = (await tool('compose_music', { workId, project: empty, scene: '短句' })).data;
-  const render = async aborts => { await send('/test/abort/' + aborts); return tool('render_audio', { workId, project, options: QUICK }); };
+  const render = async (aborts, what = 'store') => { await send(`/test/${what}/${aborts}`); return tool('render_audio', { workId, project, options: QUICK }); };
+  const counted = async () => json(await send('/test/store/0'));
   const audio = async answer => {
     assert.equal(answer.status, 'artifact-ready');
     const { status, bytes } = await send('/jobs/' + answer.data.id + '/audio', { headers: auth });
@@ -447,11 +657,33 @@ test('in real workerd an aborted job is replaced, and each free place is used on
     return answer.data.sha256;
   };
   const expected = await audio(await render(0));
-  assert.equal(await used(), 1);
-  assert.equal(await audio(await render(1)), expected); assert.equal(await used(), 2);
-  assert.match(interrupted(await render(2)), FREE); assert.equal(await used(), 3);
-  assert.equal(await audio(await render(0)), expected); assert.equal(await used(), 3);
-  assert.equal(await audio(await render(0)), expected); assert.equal(await used(), 4);
+  assert.equal(await used(), 1); assert.deepEqual(await counted(), { store: 1, compute: 1, touched: 0 });
+  // Stopped while writing: the audio is sent again and computed once.
+  for (const aborts of [1, 2]) { assert.equal(await audio(await render(aborts)), expected); assert.deepEqual(await counted(), { store: aborts + 1, compute: 1, touched: 0 }); }
+  assert.equal(await used(), 3);
+  // Three failed stores, or a computing object that stops, lead to one more computation.
+  assert.equal(await audio(await render(3)), expected); assert.deepEqual(await counted(), { store: 4, compute: 2, touched: 0 });
+  assert.equal(await audio(await render(1, 'compute')), expected); assert.deepEqual(await counted(), { store: 1, compute: 2, touched: 0 });
+  assert.equal(await used(), 5);
+  assert.match(interrupted(await render(6)), FREE); assert.deepEqual(await counted(), { store: 6, compute: 2, touched: 0 }); assert.equal(await used(), 6);
+  assert.equal(await audio(await render(0)), expected); assert.equal(await used(), 6);
+  assert.match(interrupted(await render(2, 'compute')), FREE); assert.equal(await used(), 7);
+  assert.equal(await audio(await render(0)), expected); assert.equal(await used(), 7);
+
+  // Two stores for one job at the same time: one is accepted, and its audio is whole.
+  const jobs = await mf.getDurableObjectNamespace('JOBS'), hash = await hashKey(bearer);
+  for (let round = 0; round < 5; round++) {
+    const id = crypto.randomUUID(), [one, two] = await Promise.all([0.01, 0.02].map(pitch => recording(id, pitch)));
+    const bodies = await Promise.all([one, two].map(async ({ info, each, audio }) => new Uint8Array(await new Response(audioBody(info, each, audio)).arrayBuffer())));
+    const race = async () => json(await send('/test/race', { method: 'POST', body: Buffer.concat(bodies), headers: { 'x-test-split': String(bodies[0].length), 'x-test-headers': JSON.stringify({
+      'x-aurora-private-owner': hash, 'x-aurora-private-work': id, 'x-aurora-private-origin': ORIGIN, 'x-aurora-private-object': jobs.idFromName(id).toString() }) } }));
+    const sends = await race(), [{ sha256 }] = sends.filter(({ status }) => status === 201);
+    assert.deepEqual(sends.map(({ status }) => status).sort(), [201, 409]);
+    const { status, bytes } = await send('/jobs/' + id + '/audio', { headers: auth });
+    assert.equal(status, 200); assert.equal(digest(bytes), sha256);
+    // Sent again one after the other, both are answered with the stored file.
+    for (let again = 0; again < 2; again++) assert.ok((await race()).every(answer => answer.status === 409 || answer.status === 201 && answer.sha256 === sha256));
+  }
 
   const budget = await mf.getDurableObjectNamespace('BUDGET'), object = budget.get(budget.idFromName('daily'));
   const ask = async body => (await (await object.fetch('https://budget/guzheng-credit', { method: 'POST', body: JSON.stringify(body) })).json()).status;
