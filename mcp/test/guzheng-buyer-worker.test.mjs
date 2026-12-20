@@ -286,6 +286,34 @@ test('guzheng buyer Worker in local workerd', { skip, timeout: 900000 }, async t
     assert.equal((await audio(job.id, { suffix: '/k/' + state.keyB })).status, 403);
   });
 
+  await t.test('a web page of any origin downloads that WAV with the key in a header, and can read a refusal', async () => {
+    const { job } = state, route = '/jobs/' + job.id + '/audio', ask = { 'access-control-request-method': 'GET', 'access-control-request-headers': 'authorization' };
+    const counted = async () => (await keys()).keys.map(({ orderId, today }) => [orderId, today]);
+    const before = await counted();
+    for (const origin of ['null', 'https://tool.example']) {
+      // More than the 60 a minute one address may send: asking for permission does not use them up.
+      for (let time = 0; time < 70; time++) {
+        const asked = await send(route, { method: 'OPTIONS', headers: { origin, ...ask, 'cf-connecting-ip': '203.0.113.77' } });
+        assert.equal(asked.status, 204); assert.equal(asked.headers.get('access-control-allow-origin'), '*');
+        assert.equal(asked.headers.get('access-control-allow-methods'), 'GET'); assert.equal(asked.headers.get('access-control-allow-headers'), 'authorization');
+      }
+      const response = await send(route, { headers: { origin, authorization: 'Bearer ' + state.keyA, 'cf-connecting-ip': '203.0.113.77' } });
+      assert.equal(response.status, 200); assert.equal(response.headers.get('access-control-allow-origin'), '*');
+      assert.equal(response.headers.get('access-control-expose-headers'), 'content-length, content-disposition');
+      assert.equal(response.headers.get('content-length'), String(job.bytes)); assert.equal(response.headers.get('content-disposition'), `inline; filename="guzheng-${job.id}.wav"`);
+      assert.equal(sha256(new Uint8Array(await response.arrayBuffer())), job.sha256);
+      for (const [key, status, error] of [[state.keyB, 403, 'GUZHENG_ACCESS_DENIED'], [null, 401, 'KEY_REQUIRED']]) {
+        const refused = await send(route, { headers: { origin, ...(key ? { authorization: 'Bearer ' + key } : {}) } });
+        assert.equal(refused.status, status); assert.equal(refused.headers.get('access-control-allow-origin'), '*'); assert.equal((await refused.json()).error, error);
+      }
+      for (const [closed, init] of [['/mcp', { method: 'POST' }], ['/mcp', { method: 'OPTIONS' }], ['/mcp/k/' + state.keyA, { method: 'POST' }], ['/admin'], ['/admin/api/list'], ['/hooks/portaly', { method: 'POST' }], ['/health'], [route + '/k/' + state.keyA]]) {
+        const rejected = await send(closed, { ...init, headers: { origin, ...ask } });
+        assert.equal(rejected.status, 403); assert.deepEqual(await rejected.json(), { error: 'ORIGIN_REJECTED' }); assert.equal(rejected.headers.get('access-control-allow-origin'), null);
+      }
+    }
+    assert.deepEqual(await counted(), before);
+  });
+
   const piece = async (title, bpm, lengthBeats, scene) => {
     const created = await call(state.keyA, 'create_project', { title, axes: { rhythm: { bpm, bars: 16 } } });
     const { workId } = created.data;

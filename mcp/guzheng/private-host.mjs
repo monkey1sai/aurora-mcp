@@ -35,6 +35,10 @@ const internalHeaders = [PRIVATE_OWNER, PRIVATE_WORK, PRIVATE_ORIGIN, PRIVATE_OB
 const workId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const objectId = /^[a-f0-9]{64}$/;
 const audioPath = /^\/jobs\/([a-f0-9-]{36})\/audio(?:\/k\/([A-Za-z0-9_-]{1,256})\/?)?$/;
+// The download with the key in a header is the one address a page of any origin may fetch. Pages opened from a file
+// or in a sandbox have the origin "null". The form with the key in the address stays closed to them: a page that can
+// fetch can send the header, and addresses are kept in histories and logs.
+export const openToPages = path => { const match = audioPath.exec(path); return !!match && match[2] === undefined; };
 const mcpPath = /^\/mcp(?:\/k\/[A-Za-z0-9_-]+\/?)?$/;
 export const privateRoutes = Object.freeze({
   // One object rendering and storing, as the previous release's host asks for. Remove it with the release after this.
@@ -51,6 +55,18 @@ const json = (data, status) => Response.json(data, { status, headers: { 'cache-c
 const denied = () => json({ error: 'GUZHENG_ACCESS_DENIED' }, 403);
 const unavailable = () => json({ error: 'PRIVATE_HOST_UNAVAILABLE' }, 503);
 const coded = (code, message) => Object.assign(new Error(message), { code });
+
+// Answers such a download for a page. A browser first asks whether it may send the key: that answer is fixed, so
+// nothing is looked up or counted for it. Refusals are readable too, or the page could not say why it has no audio.
+// Cookies are never allowed.
+export async function answerPage(request, download) {
+  if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: { 'access-control-allow-origin': '*',
+    'access-control-allow-methods': 'GET', 'access-control-allow-headers': 'authorization', 'access-control-max-age': '600', 'cache-control': 'no-store' } });
+  const answer = await download(), response = new Response(answer.body, answer);
+  response.headers.set('access-control-allow-origin', '*');
+  response.headers.set('access-control-expose-headers', 'content-length, content-disposition');
+  return response;
+}
 
 export async function boundedBody(request, maximum) {
   const announced = Number(request.headers.get('content-length')); if (announced > maximum) throw new Error('Request exceeds byte budget');
@@ -147,7 +163,7 @@ export function privateJobCall(env, scope, id, ownerHash, route, body, signal) {
 function matchesIngress(request, url, scope) {
   const origin = request.headers.get('origin');
   return url.origin === scope.origin && !url.search && !url.hash &&
-    (origin === null || origin === scope.origin) && !internalHeaders.some(name => request.headers.has(name));
+    (origin === null || origin === scope.origin || openToPages(url.pathname)) && !internalHeaders.some(name => request.headers.has(name));
 }
 
 async function admitted(env, request) {
@@ -157,7 +173,7 @@ async function admitted(env, request) {
 function requestAdapters(env, scope, ownerHash) {
   const delivery = id => ({
     downloadUrl: scope.origin + '/jobs/' + id + '/audio',
-    download: 'GET downloadUrl with the same Authorization header. Only when a header cannot be sent: open downloadUrl + "/k/<your key>" in a browser; that address contains the key, so never share or publish it. Only the key that rendered this job can fetch it before expiresAt.',
+    download: 'GET downloadUrl with the same Authorization header; a web page of any origin can fetch it this way too. Only when a header cannot be sent: open downloadUrl + "/k/<your key>" in a browser; that address contains the key, so never share or publish it. Only the key that rendered this job can fetch it before expiresAt.',
   });
   const limits = renderLimits(env);
   const lengths = Object.entries(limits.maxSeconds).map(([rate, seconds]) => `${seconds} s at ${rate} Hz`).join(', ');
@@ -261,6 +277,17 @@ function requestAdapters(env, scope, ownerHash) {
   };
 }
 
+// A Worker announces the length of a body only when the stream itself knows it. The one from the storing object does
+// not, so its content-length would be dropped and nobody could show the size or the progress of a download.
+function sizedBody({ body, headers }) {
+  const bytes = Number(headers.get('content-length'));
+  if (!body || !Number.isSafeInteger(bytes) || bytes < 1 || typeof FixedLengthStream !== 'function') return body;
+  const { readable, writable } = new FixedLengthStream(bytes);
+  // A source that fails also fails what the buyer reads.
+  body.pipeTo(writable).catch(() => {});
+  return readable;
+}
+
 // Used only by the dedicated buyer ingress. Only a currently active key that this
 // store issued for a paid order is admitted; every other key is rejected.
 export function createPrivateGuzhengHost(env, { productName = 'Guzheng MCP' } = {}) {
@@ -305,7 +332,11 @@ export function createPrivateGuzhengHost(env, { productName = 'Guzheng MCP' } = 
         if (!key) return keyRejected('KEY_REQUIRED');
         const response = await privateJobCall(env, scope, id, await hashKey(key), privateRoutes.audio);
         // One answer for a wrong key, another caller's job and a missing or expired job.
-        return response.ok ? response : denied();
+        if (!response.ok) return denied();
+        // Without a name, a file saved from the address with the key would be named after the key.
+        const named = new Response(sizedBody(response), response);
+        named.headers.set('content-disposition', `inline; filename="guzheng-${id}.wav"`);
+        return named;
       } catch {
         return denied();
       }

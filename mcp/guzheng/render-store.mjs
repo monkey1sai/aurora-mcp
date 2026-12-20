@@ -22,15 +22,29 @@ export function audioBody(info, digests, audio) {
   });
 }
 
+// One store, given up after TIMEOUT. A Durable Object stays up until its last timer has ended, so this one is cancelled
+// as soon as the store has ended, which AbortSignal.timeout does not allow.
+// On Cloudflare the clock stands still while an object computes, so the first limit counts from before the computation.
+// One that has run out by then costs one more send.
+async function store({ info, digests, audio, send }) {
+  const limit = new AbortController();
+  const timer = setTimeout(() => limit.abort(new DOMException('the storing object took too long', 'TimeoutError')), TIMEOUT);
+  try {
+    const response = await send(audioBody(info, digests, audio), limit.signal);
+    if (response.ok) return await response.json();
+    if (response.status === 403) throw guzhengDenied();
+    throw new Error('the storing object answered ' + response.status);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // Gives back what the storing object recorded. A refusal is thrown with its code and is not repeated; an error
 // without a code means the audio could not be stored.
-export async function handOver({ info, digests, audio, send }) {
+export async function handOver(recording) {
   for (let attempt = 1; ; attempt++) {
     try {
-      const response = await send(audioBody(info, digests, audio), AbortSignal.timeout(TIMEOUT));
-      if (response.ok) return await response.json();
-      if (response.status === 403) throw guzhengDenied();
-      throw new Error('the storing object answered ' + response.status);
+      return await store(recording);
     } catch (failure) {
       if (failure?.code === 'GUZHENG_ACCESS_DENIED') throw failure;
       reportRenderFailure(failure, { stage: 'store', attempt });

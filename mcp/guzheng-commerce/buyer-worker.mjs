@@ -7,7 +7,7 @@ import { LIMITS } from '../../src/creation/project.js';
 import { handleAdmin } from '../licensing/admin.mjs';
 import { licensingProfile } from '../licensing/mailer.mjs';
 import { handleWebhook, WEBHOOK_PATH, MAX_WEBHOOK_BYTES } from '../licensing/webhook.mjs';
-import { boundedBody, createPrivateGuzhengHost } from '../guzheng/private-host.mjs';
+import { answerPage, boundedBody, createPrivateGuzhengHost, openToPages } from '../guzheng/private-host.mjs';
 import { buyerWorks } from './buyer-works.mjs';
 
 export { KeyStore } from '../licensing/key-store.mjs';
@@ -19,9 +19,9 @@ const json = (data, status = 200) => Response.json(data, { status, headers: { 'c
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url), path = url.pathname;
-    // Same-origin pages or non-browser MCP clients. Never accept a foreign web Origin.
+    // Same-origin pages or non-browser MCP clients. A foreign web Origin may only download audio with the key in a header.
     const origin = request.headers.get('origin');
-    if (origin && origin !== url.origin) return json({ error: 'ORIGIN_REJECTED' }, 403);
+    if (origin && origin !== url.origin && !openToPages(path)) return json({ error: 'ORIGIN_REJECTED' }, 403);
     // This store admits paid orders only, so the shared admin page cannot mint an owner key here.
     if (path === '/admin/api/owner-key') return json({ error: 'OWNER_KEY_DISABLED', message: '這個服務只接受付款訂單的金鑰。' }, 403);
     const admin = await handleAdmin(request, env); if (admin) return admin;
@@ -40,9 +40,9 @@ export default {
     }
     const isMcp = path === '/mcp' || path.startsWith('/mcp/k/');
     if (!isMcp && !path.startsWith('/jobs/')) return json({ error: 'NOT_FOUND' }, 404);
-    const host = createPrivateGuzhengHost(env, { productName: licensingProfile(env).brand });
-    if (!isMcp) return host.getAudio(request);
-    const session = await host.authorize(request);
+    const host = () => createPrivateGuzhengHost(env, { productName: licensingProfile(env).brand });
+    if (!isMcp) return openToPages(path) ? answerPage(request, () => host().getAudio(request)) : host().getAudio(request);
+    const session = await host().authorize(request);
     if (session instanceof Response) return session;
     const guzhengWorks = buyerWorks(env, session);
     if (!guzhengWorks) return json({ error: 'GUZHENG_WORKS_UNAVAILABLE' }, 503);
