@@ -406,17 +406,56 @@ test('audio that was stored while only the answer was lost is neither written ag
   assert.deepEqual(await again.give(), info); assert.equal(await audioOf(env, buyer), digest(whole));
 }));
 
-test('a storing object that never answers is given up and asked again', scenario(async ({ env, log, buy }, t) => {
-  const buyer = await buy('order-silent'), { info, each, audio, send } = await offer(env, buyer);
-  let calls = 0;
+// The 30 s limits on a store that are still running. A Durable Object stays up until its last timer has ended.
+function watchLimits(t, after = 30000) {
+  const running = new Set(), set = setTimeout, clear = clearTimeout;
+  t.mock.method(globalThis, 'setTimeout', (run, ms, ...rest) => {
+    if (ms !== 30000) return set(run, ms, ...rest);
+    const timer = set(() => { running.delete(timer); run(...rest); }, after);
+    running.add(timer); return timer;
+  });
+  t.mock.method(globalThis, 'clearTimeout', timer => { running.delete(timer); clear(timer); });
+  // This kind cannot be cancelled.
   t.mock.method(AbortSignal, 'timeout', ms => {
-    const limit = new AbortController();
-    setTimeout(() => limit.abort(new DOMException('took too long', 'TimeoutError')), ms / 1000);
+    const limit = new AbortController(); setTimeout(() => limit.abort(new DOMException('took too long', 'TimeoutError')), ms);
     return limit.signal;
   });
-  const silent = (_body, signal) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
-  assert.deepEqual(await handOver({ info, digests: each, audio, send: (...args) => ++calls === 1 ? silent(...args) : send(args[0]) }), info);
-  assert.equal(calls, 2); assert.ok(log.some(line => line.includes('TimeoutError')));
+  return running;
+}
+
+test('a storing object that never answers, or stops in its answer, is given up and asked again', scenario(async ({ env, log, buy }, t) => {
+  const buyer = await buy('order-silent'), running = watchLimits(t, 30);
+  const silent = signal => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+  const halfway = signal => new Response(new ReadableStream({ start(controller) {
+    controller.enqueue(new TextEncoder().encode('{')); signal.addEventListener('abort', () => controller.error(signal.reason));
+  } }), { status: 201 });
+  for (const stuck of [silent, halfway]) {
+    const id = crypto.randomUUID(), { info, each, audio, send } = await offer(env, buyer, { id });
+    let calls = 0;
+    assert.deepEqual(await handOver({ info, digests: each, audio, send: (body, signal) => ++calls === 1 ? stuck(signal) : send(body) }), info);
+    assert.equal(calls, 2); assert.equal(running.size, 0);
+  }
+  assert.equal(log.filter(line => line.includes('TimeoutError')).length, 2);
+}));
+
+test('however a store ends, its limit ends with it', scenario(async ({ env, buy, refund }, t) => {
+  const buyer = await buy('order-limits'), jobs = env.JOBS, running = watchLimits(t);
+  const ended = async (deaths, stage) => {
+    env.JOBS = jobs;
+    const id = crypto.randomUUID(), seen = resetWhileStoring(env, deaths, stage), { info, each, audio, send } = await offer(env, buyer, { id });
+    const answer = await handOver({ info, digests: each, audio, send: (...args) => {
+      // One store at a time, each with its own limit, and none while waiting to send again.
+      assert.equal(running.size, 1); return send(...args);
+    } }).then(stored => stored.status, failure => failure.code ?? 'given up');
+    assert.equal(running.size, 0, answer);
+    return [answer, seen.store.length];
+  };
+  assert.deepEqual(await ended(0), ['artifact-ready', 1]);
+  assert.deepEqual(await ended(1), ['artifact-ready', 2]);
+  assert.deepEqual(await ended(2, 'answer'), ['artifact-ready', 3]);
+  assert.deepEqual(await ended(3), ['given up', 3]);
+  await refund('order-limits');
+  assert.deepEqual(await ended(0), ['GUZHENG_ACCESS_DENIED', 1]);
 }));
 
 test('a half-written job cannot be read, and is removed when nobody completes it', scenario(async ({ env, buy }) => {
@@ -623,9 +662,9 @@ export default { async fetch(request, env, ctx) {
 
 test('in real workerd an aborted store is sent again, and each free place is used once', { skip: !(bundle && miniflareDir && bank) && 'requires the packed Worker, Miniflare and the private PCM bank', timeout: 300000 }, async t => {
   const { Miniflare, convertV4MiniflareOptions } = await import(pathToFileURL(path.join(miniflareDir, 'dist/src/index.js')).href);
-  const mails = [];
-  const mf = new Miniflare(convertV4MiniflareOptions({
-    modulesRoot: path.dirname(bundle),
+  const mails = [], ended = [];
+  const mf = new Miniflare(convertV4MiniflareOptions({ workers: [{
+    name: 'guzheng', tails: ['tail'], modulesRoot: path.dirname(bundle),
     modules: [{ type: 'ESModule', path: path.join(path.dirname(bundle), 'interrupt-test.mjs'), contents: WRAPPER }, { type: 'ESModule', path: bundle }],
     compatibilityDate: config.compatibility_date, compatibilityFlags: config.compatibility_flags,
     durableObjects: Object.fromEntries(config.durable_objects.bindings.map(b => [b.name, { className: b.class_name, useSQLite: true }])),
@@ -633,7 +672,12 @@ test('in real workerd an aborted store is sent again, and each free place is use
     ratelimits: Object.fromEntries(config.ratelimits.map(r => [r.name, { namespace_id: r.namespace_id, simple: r.simple }])),
     bindings: { ...config.vars, PORTALY_WEBHOOK_SECRET: SECRET, RESEND_API_KEY: 'synthetic', ADMIN_TOKEN: 'synthetic-admin', OWNER_EMAIL: 'owner@example.test' },
     outboundService: async request => { mails.push(await request.json()); return Response.json({ id: 'mail' }); },
-  }));
+  }, {
+    // Hears of each request once the object that served it has ended.
+    name: 'tail', modules: true, compatibilityDate: config.compatibility_date, serviceBindings: { ENDED: async request => { ended.push(...await request.json()); return new Response(); } },
+    script: `export default { fetch: () => new Response(), tail: (events, env) => env.ENDED.fetch('http://test/', { method: 'POST',
+      body: JSON.stringify(events.map(({ event, outcome }) => new URL(event.request.url).pathname.split('/').at(-1) + ' ' + outcome)) }) };`,
+  }] }));
   t.after(() => mf.dispose());
   const samples = await mf.getR2Bucket('GUZHENG_PRIVATE_SAMPLES');
   for (const name of (await readdir(bank)).filter(file => file.endsWith('.s16le'))) await samples.put(name, await readFile(path.join(bank, name)));
@@ -656,7 +700,11 @@ test('in real workerd an aborted store is sent again, and each free place is use
     assert.equal(status, 200); assert.equal(bytes.length, answer.data.bytes); assert.equal(digest(bytes), answer.data.sha256);
     return answer.data.sha256;
   };
-  const expected = await audio(await render(0));
+  const first = await render(0), answered = Date.now();
+  // Nothing keeps the computing object up once the buyer has the answer.
+  while (!ended.includes('compute ok') && Date.now() < answered + 5000) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.ok(ended.includes('compute ok'), 'the computing object was still up 5 s after the answer');
+  const expected = await audio(first);
   assert.equal(await used(), 1); assert.deepEqual(await counted(), { store: 1, compute: 1, touched: 0 });
   // Stopped while writing: the audio is sent again and computed once.
   for (const aborts of [1, 2]) { assert.equal(await audio(await render(aborts)), expected); assert.deepEqual(await counted(), { store: aborts + 1, compute: 1, touched: 0 }); }
